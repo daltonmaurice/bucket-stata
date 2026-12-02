@@ -1,0 +1,6 @@
+.venv/
+__pycache__/
+.pytest_cache/
+# Stata logs: their banner holds the licence's serial number and licensee
+*.log
+*.smcl

@@ -1,0 +1,24 @@
+[project]
+name = "bucket"
+version = "0.3.0"
+description = "Read one file, or part of a Parquet file, from an S3 or S3-compatible bucket into Stata"
+requires-python = ">=3.11"
+# bucket's own dependencies are in the header of bucket_script, pinned in bucket_script.lock.
+dependencies = []
+
+[dependency-groups]
+# For pytest on bucket_script, and for the moto server and fixtures of the Stata tests
+dev = [
+    "pytest",
+    "moto[server]",
+    "boto3",
+    "duckdb",
+    "fsspec",
+    "pyyaml",
+]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

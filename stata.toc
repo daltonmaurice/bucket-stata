@@ -1,0 +1,3 @@
+v 3
+d bucket: read files from S3 buckets into Stata
+p bucket read one file, or part of a Parquet file, from an S3 or S3-compatible bucket

@@ -1,0 +1,17 @@
+v 3
+d bucket: read a file, part of a Parquet file, or several files as one, from an S3 or S3-compatible bucket
+d
+d Reads a .dta, .parquet or .csv file from AWS S3, Wasabi, MinIO or any
+d S3-compatible store, using the standard AWS credential chain. From a Parquet
+d file it can fetch only some columns and the rows that match a SQL condition,
+d read a folder of .dta, .parquet and .csv files (or a manifest's list) as one dataset, and
+d describe a file from its footer. It can read a given S3 version, check a
+d file's md5, and keep what it reads in a cache. A config file can change its defaults.
+d Requires Stata 14 or newer and uv (https://docs.astral.sh/uv/), which installs
+d the Python and packages bucket needs on first use.
+d
+d Distribution-Date: 20261125
+f bucket.ado
+f bucket.sthlp
+F bucket_script
+F bucket_script.lock
