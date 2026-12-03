@@ -1,5 +1,5 @@
 {smcl}
-{* *! version 0.5.0  25nov2026}{...}
+{* *! version 0.5.1  02dec2026}{...}
 {viewerjumpto "Syntax" "bucket##syntax"}{...}
 {viewerjumpto "Description" "bucket##description"}{...}
 {viewerjumpto "Options" "bucket##options"}{...}
@@ -368,10 +368,10 @@ Then {cmd:bucket "s3://my-bucket/x.dta", profile(wasabi)} reads from Wasabi. An
 
 {pstd}
 {bf:Temporary files.} {cmd:bucket} downloads to a path that mirrors where the
-file came from, {it:tmpdir}{cmd:/bucket/}{it:run}{cmd:/}{it:bucket}{cmd:/}{it:key},
+file came from, {it:tmpdir}{cmd:/bucket-}{it:run}{cmd:/}{it:bucket}{cmd:/}{it:key},
 so {cmd:c(filename)}, {cmd:describe} and error messages name the source. Each
-run has its own folder, deleted when {cmd:bucket} ends, whether it succeeded or
-failed. On Windows, the middle of a long key is shortened to keep the path under
+run has its own folder, readable by you only, deleted when {cmd:bucket} ends,
+whether it succeeded or failed. On Windows, the middle of a long key is shortened to keep the path under
 260 characters; the file name is kept.
 
 {marker cache}{...}

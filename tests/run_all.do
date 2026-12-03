@@ -89,14 +89,14 @@ program logged
     c_local found `found'
 end
 
-* This Stata's files in its temp folder (tempfiles), and its bucket run folders under it, both
-* named St<pid>.<n>: other Stata sessions may be using the same temp folder
+* This Stata's files in its temp folder (tempfiles), named St<pid>.<n>, and its bucket run
+* folders there, bucket-St<pid>.<n>: other Stata sessions may be using the same temp folder
 program temp_state, rclass
     tempfile probe
     mata: st_local("mine", substr(pathbasename(st_local("probe")), 1, strpos(pathbasename(st_local("probe")), ".")))
     if c(os) == "Windows" local mine "ST"    // ST_<n>.tmp: all sessions' names look alike
     local files : dir "`c(tmpdir)'" files "`mine'*"
-    mata: st_local("runs", invtokens(dir(pathjoin(c("tmpdir"), "bucket"), "dirs", st_local("mine") + "*")'))
+    mata: st_local("runs", invtokens(dir(c("tmpdir"), "dirs", "bucket-" + st_local("mine") + "*")'))
     return local files `"`files'"'
     return local runs `"`runs'"'
 end
@@ -215,7 +215,7 @@ string scalar uv_marker(string scalar lock)
     text = ""
     while ((chunk = fread(fh, 65536)) != J(0, 0, "")) text = text + chunk
     fclose(fh)
-    return(pathjoin(pathjoin(c("tmpdir"), "bucket"), "uv-ready-" + strofreal(hash1(text), "%12.0f")))
+    return(pathjoin(c("tmpdir"), "bucket-uv-ready-" + strofreal(hash1(text), "%12.0f")))
 }
 
 void log_has_line(string scalar path, string scalar want)
@@ -476,7 +476,7 @@ program t_mirrored_path
     di as txt `"  c(filename): `file'"'
     assert strpos(`"`file'"', "`c(tmpdir)'") == 1
     local sep $S3RUNSEP
-    assert ustrregexm(`"`file'"', "`sep'bucket`sep'[^/\\]+`sep'bucket-test`sep'files`sep'auto\.dta$")
+    assert ustrregexm(`"`file'"', "`sep'bucket-[^/\\]+`sep'bucket-test`sep'files`sep'auto\.dta$")
     capture confirm file `"`file'"'
     assert _rc                                  // deleted with its run folder
     temp_state
@@ -975,6 +975,22 @@ program t_keys_any_character
     assert `"`r(runs)'"' == `"`runs'"'                // every run folder deleted, whatever its file is called
 end
 
+program t_key_ends_quotes
+    * A folder read as one, in parts, where a key holds "': in a Stata expression that held the
+    * key in compound quotes, the "' would end them and the rest would run. The key is read,
+    * and goes in _source, as it is; nothing in it runs
+    local pwned "`c(tmpdir)'bucket-pwned3.txt"
+    capture erase "`pwned'"
+    local key = "quote/x" + char(34) + char(39) + " != " + char(34) + char(34) + " | filewrite(c(tmpdir)+" ///
+        + char(34) + "bucket-pwned3.txt" + char(34) + "," + char(34) + "1" + char(34) + ") > 0 | " ///
+        + char(96) + char(34) + "y.csv"
+    bucket "s3://bucket-test/quote/", allfiles $EP clear
+    assert _N == 4 & r(nfiles) == 2
+    assert !fileexists("`pwned'")
+    mata: assert(anyof(st_sdata(., "_source"), st_local("key")))
+    mata: assert(anyof(st_sdata(., "_source"), "quote/a.csv"))
+end
+
 
 * ---- tests: .dta, .parquet and CSV files read as one -------------------------------------
 
@@ -1447,7 +1463,7 @@ local all t_installed t_first_call_notice t_dta t_parquet t_csv t_unsupported_ty
     t_folder_of_dta_files                                                                      ///
     t_version t_version_missing t_md5 t_cache t_cache_parts t_cache_clear                     ///
     t_check_order t_int64 t_folder_read t_manifest t_describe t_memory t_where_hints           ///
-    t_varlist_wildcards t_keys_any_character                                                   ///
+    t_varlist_wildcards t_keys_any_character t_key_ends_quotes                                 ///
     t_mixed_folder t_mixed_varlist t_mixed_where t_mixed_labels t_mixed_source_exists          ///
     t_mixed_manifest t_frames t_generate                                                       ///
     t_config t_uv_from_config t_settings t_settings_uv                                         ///

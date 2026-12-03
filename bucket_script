@@ -1062,16 +1062,17 @@ def loading_many(rows: int, nfiles: int, memory: int, at_most: bool = False) -> 
 
 _WINDOWS_FORBIDDEN = set('<>:"|?*\\') | {chr(i) for i in range(32)}
 # Not in a file name anywhere: Stata's loaders (import delimited is an ado-file) expand a macro
-# reference the name holds, so a key such as x`=filewrite(...)'.csv would run code; and Stata
-# reads \ as a folder separator on every system, so it could not delete a file whose name holds one
-_STATA_EXPANDS = set("`$\\")
+# reference the name holds, so a key such as x`=filewrite(...)'.csv would run code; a " ends a
+# quoted name, and with a ' after it, compound quotes; and Stata reads \ as a folder separator
+# on every system, so it could not delete a file whose name holds one
+_STATA_EXPANDS = set('`$\\"')
 
 
 def mirror_path(rundir: str, bucket: str, key: str, windows: bool | None = None,
                 limit: int = WINDOWS_MAX_PATH - DOWNLOAD_SUFFIX) -> str:
     """Where to put s3://bucket/key in the run folder, as <rundir>/<bucket>/<key>, with
     the key's folders and its file name. Names that are not safe on disk are changed
-    ('..', `, $ and \\, and on Windows the characters it forbids). On Windows the path is kept within
+    ('..', `, $, \\ and ", and on Windows the characters it forbids). On Windows the path is kept within
     limit by shortening the middle of the key's folders, then of the file name's stem: by
     default MAX_PATH less the suffix of the temp file boto3 downloads to, beside the path."""
     windows = (os.name == "nt") if windows is None else windows
@@ -1523,7 +1524,12 @@ class Read:
 
 def run(request: dict[str, str]) -> dict:
     """Do what the request asks; the result, as the ado reads it (see write_result). The
-    config file's warnings go above whatever it prints, or above its error."""
+    config file's warnings go above whatever it prints, or above its error. The run folder
+    is made private first: it will hold the files read, and Stata makes folders that others
+    can read."""
+    rundir = request.get("rundir", "")
+    if rundir and os.name != "nt" and os.path.isdir(rundir):
+        os.chmod(rundir, 0o700)
     config = Config(request)
     AWS_FILES.update(config.aws_files())
     try:
@@ -1993,7 +1999,9 @@ def write_result(path: str, result: dict) -> None:
     the settings). For several files to load in parts (see read_mixed), also s3vars,
     s3matched, s3label, s3partsdir, s3generate, and for each part i s3part<i>ext,
     s3part<i>path, s3part<i>key, s3part<i>empty, s3part<i>n and its first labels s3part<i>l1
-    to l3. Written whole or not at all."""
+    to l3. Written into the file the ado made for it (not by a rename, which would need a
+    second name in the temp folder), and ended with RESULT_END, so that the ado runs only a
+    result written whole."""
     lines, parts = result.get("lines", []), result.get("parts", [])
     values = {
         "s3rc": result["rc"], "s3msg": smcl_text(result.get("msg", "")),
@@ -2015,9 +2023,13 @@ def write_result(path: str, result: dict) -> None:
         values.update({f"s3part{i}ext": part["ext"], f"s3part{i}path": part["path"], f"s3part{i}key": part["key"],
                        f"s3part{i}empty": part["empty"], f"s3part{i}n": part["n"]})
         values.update({f"s3part{i}l{j}": label for j, label in enumerate(part["labels"][:3], 1)})
-    with open(path + ".part", "w", encoding="utf-8") as f:
+    with open(path, "w", encoding="utf-8") as f:
         f.writelines(stata_local(name, str(value)) + "\n" for name, value in values.items())
-    os.replace(path + ".part", path)
+        f.write(RESULT_END + "\n")
+
+
+# The result's last line, which the ado checks for (_bucket_written)
+RESULT_END = "* the end of bucket_script's result"
 
 
 # Written as char(): what Stata would read as a quote, a macro or an escape, and the control

@@ -42,6 +42,9 @@ MACRO_NAME = 'x`=filewrite(c(tmpdir)+"bucket-pwned.txt","1")\'$S3TMP.csv'  # wou
 # be read as it is, not expanded or cut short (run_all.do builds the same keys with char())
 ANY_KEYS = ['keys/a"b.csv', "keys/a\\b.csv", "keys/a$S3TMP.csv", "keys/a\\`b'\\$c.csv", "keys/a\u2028b.csv",
             'keys/x`=filewrite(c(tmpdir)+"bucket-pwned2.txt","1")\'.csv']
+# A key whose "' would end compound quotes, and whose rest would then run, in a Stata expression
+# that held it as `"<key>"' != "" (run_all.do builds the same key with char())
+QUOTE_KEY = 'quote/x"\' != "" | filewrite(c(tmpdir)+"bucket-pwned3.txt","1") > 0 | `"y.csv'
 # 400,000 rows that take about 52 MB in Stata, more than set max_memory 32m allows
 MANY = "SELECT i::INTEGER AS id, repeat('x', 120) || i::VARCHAR AS s FROM range(400000) t(i)"
 # mixed/: with the .dta files run_all.do writes, a column x that is a number in some files and
@@ -167,6 +170,8 @@ def seed(endpoint: str, scratch: Path) -> str:
         ("bucket-test", "mixed/a.parquet", parquet["small"]),
         ("bucket-test", "mixed/c.csv", MIXED_CSV),
         ("bucket-test", "mixed/readme.txt", b"not data\n"),
+        ("bucket-test", "quote/a.csv", csv),
+        ("bucket-test", QUOTE_KEY, csv),
         *[("bucket-test", path.relative_to(scratch / "dta").as_posix(), path.read_bytes())
           for path in sorted((scratch / "dta").rglob("*")) if path.is_file()],
         ("bucket-test", "empty/", b""),

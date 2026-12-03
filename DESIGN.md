@@ -56,19 +56,34 @@ Other behaviour:
 - `clear` works as in `use`: data in memory that has changed and no `clear` gives rc 4, checked
   before anything else, so offline too (phase 1d).
 - **The temp file's path mirrors where it came from:**
-  `<c(tmpdir)>/bucket/<run id>/<bucket>/<key>`, keeping the original file name. For example,
-  `.../bucket/k3x9/my-bucket/firms/firms.dta`.
+  `<c(tmpdir)>/bucket-<run id>/<bucket>/<key>`, keeping the original file name. For example,
+  `.../bucket-St4821.000002/my-bucket/firms/firms.dta`.
   - Error messages then show where the data came from, and so do `c(filename)` and `describe`
     after a `.dta` load (`import parquet` and `import delimited` do not set `c(filename)`).
   - The per-run folder keeps two Stata sessions reading the same file from colliding.
   - Filtered Parquet results use the same path.
   - `` ` `` and `$` in the bucket or key become `_` in the path: Stata expands a macro reference
     a file name holds, even inside its own loaders (`import delimited` is an ado-file), and
-    `` `=...' `` would run code. On Windows, so do the characters it forbids.
+    `` `=...' `` would run code. So does `"`, which ends a quoted name (and with `'` after it,
+    compound quotes). On Windows, so do the characters it forbids.
   - On Windows, keep the path under the 260-character limit by shortening the middle of long
     keys while keeping the file name. The limit leaves room for the 9 characters boto3 adds to
     the name of the file it writes while it downloads (`.xxxxxxxx`, beside the path).
 - The whole run folder is deleted when the command ends, whether it succeeded or failed.
+- **A temp folder other users can write to** (`c(tmpdir)` is `/tmp` on Linux; macOS and Windows
+  give each user their own). Stata names temp files `St<pid>.<n>`, which others can guess, and
+  `tempfile` names a file without making it. So:
+  - The ado makes the result and stderr files itself, empty, before it runs the script: Mata's
+    `fopen()` with `"w"` makes only a new file, so a file someone else made first under that
+    name is an error, not a result to run. The script writes into those files (not to a second
+    name renamed over them), and the ado runs the result only if it ends with the script's
+    last line, `* the end of bucket_script's result`.
+  - The run folder sits in the temp folder itself, as `bucket-<run id>`: a folder of bucket's
+    there would belong to whoever made it first, could not hold other users' run folders, and
+    its owner could rename theirs. In `/tmp` (sticky) no one else can rename or delete it.
+  - Stata makes folders readable by everyone (`mkdir`'s `public` makes no difference), so the
+    script makes the run folder private (0700) before it writes anything in it: it holds the
+    files read, which can be licensed data.
 - After a load, it prints one line for the log and returns it in `r()`:
   `bucket: s3://bucket/key (1.2 MB, S3 version 3HL4kqtJ...)`. The returned values are `r(url)`,
   `r(size)`, `r(fetched)` and `r(version_id)`. `r(version_id)` is empty when the bucket has no
@@ -297,7 +312,7 @@ bucket cache clear
   `save, replace` would otherwise write the user's edits into the cache, to be served later as
   that S3 version. Stata refuses (rc 608) to overwrite a read-only file.
 - **Private:** cached files can be licensed data, and they stay until the cache is cleared,
-  unlike the run folder in Stata's per-user temp folder. So the cache folder (when `bucket`
+  unlike the run folder, which is deleted after each run. So the cache folder (when `bucket`
   makes it) and each `<id>` folder are made readable by the user only (0700), and cached files
   0400. A cache folder that was already there, chosen with `BUCKET_CACHE`, keeps its mode.
 - **Clearing** deletes only the folders whose names are cache ids (32 hex digits) and that hold
@@ -420,8 +435,13 @@ bucket describe using "s3://BUCKET/KEY" [, version(ID) endpoint(URL) profile(NAM
     is given with `macval()`, so a key passed in compound quotes (as `mintd use` passes one) is
     read exactly. A local file's name has `_` for `\` as well as for `` ` `` and `$`: Stata reads
     `\` as a folder separator on every system, and could not delete such a file.
+    `macval()` stops expansion, not quoting: a key holding `"'` ends the compound quotes around
+    it, so a key from S3 is never put in a Stata expression. Where the ado tests one (whether a
+    part of a folder read has a key, for `_source`), Mata does (security review, 2026-12-02:
+    until then, a key such as ``x"' != "" | filewrite(...) > 0 | `"y.csv`` in a folder read as
+    one ran its `filewrite()`). For the same reason a local file's name has `_` for `"` too.
 12. **The first-run note** shows only until uv has run `bucket_script` with this lock file once.
-    The ado then writes a marker, `<c(tmpdir)>/bucket/uv-ready-<hash>`, named by Mata's `hash1()`
+    The ado then writes a marker, `<c(tmpdir)>/bucket-uv-ready-<hash>`, named by Mata's `hash1()`
     of the lock file, so a new lock (a new release) shows the note again.
 13. **Folder listings** end with the files' total size, and an example of reading part of the
     largest Parquet file with a varlist and `where()`. When uv runs but prints nothing (a

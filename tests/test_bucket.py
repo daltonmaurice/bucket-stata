@@ -150,8 +150,9 @@ def test_result_file_has_one_line_per_local_whatever_the_values_hold(tmp_path):
     script.write_result(str(tmp_path / "res.do"), {
         "rc": 0, "url": evil, "dest": evil, "summary": evil, "msg": evil, "lines": [evil, evil]})
     lines = (tmp_path / "res.do").read_bytes().split(b"\n")
-    assert lines[-1] == b"" and len(lines) - 1 == 25  # 23 locals, and s3line1 and s3line2
-    assert all(line.startswith(b"local s3") for line in lines[:-1])
+    assert lines[-1] == b"" and lines[-2] == script.RESULT_END.encode()  # the line the ado checks for
+    assert len(lines) - 2 == 25  # 23 locals, and s3line1 and s3line2
+    assert all(line.startswith(b"local s3") for line in lines[:-2])
     assert b"\r" not in b"".join(lines)
 
 
@@ -164,7 +165,27 @@ def test_request_and_result_files(tmp_path):
     assert 'local s3rc : display "198"' in text
     assert 'local s3msg : display "bad {c -(}x{c )-}"' in text
     assert 'local s3nlines : display "2"' in text and 'local s3line2 : display "two"' in text
+    assert text.endswith(script.RESULT_END + "\n")
     assert not (tmp_path / "res.do.part").exists()
+
+
+def test_result_is_written_into_the_file_the_ado_made(tmp_path):
+    # The ado makes the result file, empty, so that no one else can; the script writes into
+    # that file (the same inode), not a new one renamed over it
+    path = tmp_path / "res.do"
+    path.write_text("")
+    inode = path.stat().st_ino
+    script.write_result(str(path), {"rc": 0})
+    assert path.stat().st_ino == inode and path.read_text().endswith(script.RESULT_END + "\n")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows has no such modes; its temp folder is the user's own")
+def test_run_makes_the_run_folder_private(tmp_path):
+    rundir = tmp_path / "bucket-St1.000001"
+    rundir.mkdir(mode=0o755)
+    os.chmod(rundir, 0o755)
+    script.run({"rundir": str(rundir), "settings": "1", "g_cache": str(tmp_path / "cache")})
+    assert stat.S_IMODE(rundir.stat().st_mode) == 0o700
 
 
 # ---- the temp file mirrors the source ---------------------------------------------
@@ -178,6 +199,8 @@ def test_mirror_path_keeps_bucket_folders_and_name():
     # and so are ` and $, which Stata's loaders would expand as macros (`=...' runs code), and \,
     # which Stata reads as a folder separator
     assert script.mirror_path("/r", "b$", "a$b/x`=f()'\\y.csv", windows=False) == "/r/b_/a_b/x_=f()'_y.csv"
+    # and ", which ends a quoted name (and with ' after it, compound quotes)
+    assert script.mirror_path("/r", "b", 'a"\'/x"\' | f() | `"y.csv', windows=False) == "/r/b/a_'/x_' | f() | __y.csv"
 
 
 def test_mirror_path_on_windows_changes_forbidden_characters():

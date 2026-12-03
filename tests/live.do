@@ -281,10 +281,10 @@ if `fileok' {
     erase "`config'"
 }
 
-* nothing left in the temp folder by this session (its run folders are named St<pid>.<n>)
+* nothing left in the temp folder by this session (its run folders are named bucket-St<pid>.<n>)
 tempfile probe
 mata: st_local("mine", substr(pathbasename(st_local("probe")), 1, strpos(pathbasename(st_local("probe")), ".")))
-local runs : dir "`c(tmpdir)'/bucket" dirs "`mine'*"
+local runs : dir "`c(tmpdir)'" dirs "bucket-`mine'*"
 assert `"`runs'"' == ""
 
 if `"$LIVE_SKIPPED"' == "" di as res "bucket live tests: all passed"

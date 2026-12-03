@@ -59,8 +59,8 @@ display c(filename)
 
 - [ ] The first call prints the uv notice only if uv has not yet run bucket on this computer (it does not
       come back in a new session); each load prints a `(loading ...)` line, then its `bucket:` line.
-- [ ] `c(filename)` is `...\bucket\ST_...\my-bucket\firms\firms.dta`.
-- [ ] Afterwards `%TEMP%\bucket` holds no folders (a file `uv-ready-...` is bucket's marker).
+- [ ] `c(filename)` is `...\bucket-ST_...\my-bucket\firms\firms.dta`.
+- [ ] Afterwards `%TEMP%` holds no `bucket-ST_...` folders (a file `bucket-uv-ready-...` is bucket's marker).
 - [ ] Repeat the three calls with Stata's working directory and `c(tmpdir)` on paths with
       spaces (e.g. `cd "C:\Users\you\My Projects"`), and with a Windows user name that has a
       space or a non-ASCII letter if you have one.

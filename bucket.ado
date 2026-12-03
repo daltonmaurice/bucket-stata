@@ -1,4 +1,4 @@
-*! version 0.5.0  25nov2026
+*! version 0.5.1  02dec2026
 *! bucket: read a file, part of a Parquet file, or several files as one, from an S3 or
 *! S3-compatible bucket. The S3 work is done by bucket_script, a Python script that uv runs; see help bucket.
 program bucket, rclass
@@ -102,9 +102,13 @@ program bucket, rclass
     }
     local script `"`r(fn)'"'
 
-    * The run folder, <c(tmpdir)>/bucket/<run id>: the file goes in it, as <bucket>/<key>
-    mata: st_local("rundir", _bucket_rundir())
+    * The result and stderr files, made here, empty, before anything else can make them: in a
+    * temp folder others can write to (/tmp on Linux), a file another user made first under the
+    * same name would otherwise be run as the result. Then the run folder,
+    * <c(tmpdir)>/bucket-<run id>: the file goes in it, as <bucket>/<key>
     tempfile request result stderr
+    mata: _bucket_claim((st_local("result"), st_local("stderr")))
+    mata: st_local("rundir", _bucket_rundir())
     mata: _bucket_request(st_local("request"), tokens("url usingform vars where endpoint profile region " ///
         + "version md5 manifest allfiles generate describe cache cacheclear settings opts rundir parquet_ok " ///
         + "config configfrom uv uvfrom uvdirs uvdirsfrom g_endpoint g_profile g_region g_mintd_profile " ///
@@ -123,8 +127,9 @@ program bucket, rclass
         quietly shell "`uv'" run --locked --script "`script'" "`request'" "`result'" > "`stderr'" 2>&1
     }
 
-    capture confirm file `"`result'"'
-    if _rc {
+    * Run only a result bucket_script wrote whole: it ends with its last line
+    mata: st_local("written", strofreal(_bucket_written(st_local("result"))))
+    if !`written' {
         mata: _bucket_rmtree(st_local("rundir"))
         mata: st_local("said", strofreal(_bucket_filled(st_local("stderr"))))
         if `said' {
@@ -382,7 +387,10 @@ program _bucket_parts
                 }
             }
         }
-        if `"`macval(s3part`i'key)'"' != "" {
+        * The key is S3's, so it is tested in Mata: in a Stata expression, a "' it held would
+        * end the quotes and the rest would run
+        mata: st_local("haskey", strofreal(st_local("s3part`i'key") != ""))
+        if `haskey' {
             capture confirm new variable `source'
             if _rc {
                 mata: errprintf("the files of %s have a column %s already, the name bucket gives the column that says which file each row came from: name another with generate()\n", st_local("s3label"), st_local("source"))
@@ -429,21 +437,46 @@ end
 version 14
 mata:
 
-// A new run folder, <c(tmpdir)>/bucket/<a new Stata tempfile name>, made here so that no
-// other run, in this session or another, can have it
+// A new run folder, <c(tmpdir)>/bucket-<a new Stata tempfile name>, made here so that no
+// other run, in this session or another, can have it. It sits in the temp folder itself, not
+// in a folder of bucket's there: in a temp folder users share (/tmp on Linux), such a folder
+// would belong to whoever made it first, and could not hold another user's run folders, nor
+// keep them safe. bucket_script makes it private (0700) before it puts anything in it.
 string scalar _bucket_rundir()
 {
-    string scalar base, dir
+    string scalar dir
     real scalar i
 
-    base = pathjoin(c("tmpdir"), "bucket")
-    if (!direxists(base)) (void) _mkdir(base)
     for (i = 1; i <= 100; i++) {
-        dir = pathjoin(base, pathbasename(st_tempfilename()))
+        dir = pathjoin(c("tmpdir"), "bucket-" + pathbasename(st_tempfilename()))
         if (_mkdir(dir) == 0) return(dir)
     }
-    errprintf("the bucket command cannot make a folder in %s\n", base)
+    errprintf("the bucket command cannot make a folder in %s\n", c("tmpdir"))
     exit(603)
+}
+
+// Make each file, empty; an error if one exists already (fopen's "w" makes a new file only)
+void _bucket_claim(string rowvector paths)
+{
+    real scalar i, fh
+
+    for (i = 1; i <= length(paths); i++) {
+        fh = _fopen(paths[i], "w")
+        if (fh < 0) {
+            errprintf("the bucket command cannot make its temp file %s: a file of that name exists already, or the folder cannot be written\n", paths[i])
+            exit(-fh)
+        }
+        fclose(fh)
+    }
+}
+
+// Whether bucket_script wrote the result whole: it ends with this line
+real scalar _bucket_written(string scalar path)
+{
+    string colvector lines
+
+    lines = cat(path)
+    return(rows(lines) > 0 ? lines[rows(lines)] == "* the end of bucket_script's result" : 0)
 }
 
 // The request for bucket_script: a name=value line for each of the caller's locals named,
@@ -465,8 +498,9 @@ string scalar _bucket_fullpath(string scalar path)
     return(pathjoin(pwd(), path))
 }
 
-// The file that says uv has set up Python and packages for this lock file: in the folder of
-// the run folders, named by a hash of the lock file beside the script ("" if it cannot be read)
+// The file that says uv has set up Python and packages for this lock file: in the temp folder,
+// beside the run folders, named by a hash of the lock file beside the script ("" if it cannot
+// be read)
 string scalar _bucket_marker(string scalar script)
 {
     real scalar fh
@@ -477,7 +511,7 @@ string scalar _bucket_marker(string scalar script)
     text = ""
     while ((chunk = fread(fh, 65536)) != J(0, 0, "")) text = text + chunk
     fclose(fh)
-    return(pathjoin(pathjoin(c("tmpdir"), "bucket"), "uv-ready-" + strofreal(hash1(text), "%12.0f")))
+    return(pathjoin(c("tmpdir"), "bucket-uv-ready-" + strofreal(hash1(text), "%12.0f")))
 }
 
 void _bucket_touch(string scalar path)
@@ -508,7 +542,7 @@ void _bucket_rmtree(string scalar dir)
 
     if (dir == "" | !direxists(dir)) return
     pathsplit(dir, parent, name)
-    if (pathbasename(parent) != "bucket") return  // only ever a run folder
+    if (substr(name, 1, 7) != "bucket-") return  // only ever a run folder
     _bucket_rmcontents(dir)
 }
 

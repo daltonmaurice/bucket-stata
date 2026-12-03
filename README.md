@@ -246,7 +246,7 @@ bucket.ado ──writes──▶ request file (URL, options, varlist, where(), r
     └─ shell: uv run --locked --script bucket_script <request> <result>
                   │  boto3: find the file, download it (or DuckDB: fetch part of a Parquet file)
                   ▼
-       <c(tmpdir)>/bucket/<run>/<bucket>/<key>      and a result do-file of locals
+       <c(tmpdir)>/bucket-<run>/<bucket>/<key>      and a result do-file of locals
        (with cache: <cache>/<id>/<bucket>/<key>, kept)
     │
 bucket.ado ◀─ quietly include result; use / import parquet / import delimited; delete the run folder
