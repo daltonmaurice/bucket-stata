@@ -206,7 +206,7 @@ real scalar count_files(string scalar path)
 }
 
 // The marker bucket.ado writes once uv has run bucket_script with this lock file, as it names it
-string scalar uv_marker(string scalar lock)
+string scalar uv_marker(string scalar lock, string scalar home)
 {
     real scalar fh
     string scalar text, chunk
@@ -215,7 +215,7 @@ string scalar uv_marker(string scalar lock)
     text = ""
     while ((chunk = fread(fh, 65536)) != J(0, 0, "")) text = text + chunk
     fclose(fh)
-    return(pathjoin(c("tmpdir"), "bucket-uv-ready-" + strofreal(hash1(text), "%12.0f")))
+    return(pathjoin(c("tmpdir"), "bucket-uv-ready-" + strofreal(hash1(text + char(10) + c("username") + char(10) + home), "%12.0f")))
 }
 
 void log_has_line(string scalar path, string scalar want)
@@ -252,8 +252,9 @@ program t_first_call_notice
     * The note shows until uv has run bucket_script with this lock file once, in any session: a
     * marker named by the lock file's hash says it has
     local notice "(the bucket command runs its Python part with uv; a first run on this computer installs Python and packages, which can take a minute)"
+    local home : environment `=cond(c(os) == "Windows", "USERPROFILE", "HOME")'
     quietly findfile bucket_script.lock
-    mata: st_local("marker", uv_marker(st_global("r(fn)")))
+    mata: st_local("marker", uv_marker(st_global("r(fn)"), st_local("home")))
     capture erase "`marker'"
     run_logged bucket "s3://bucket-test/files/small.csv", $EP clear
     logged "`notice'", exact
@@ -708,12 +709,15 @@ program t_cache
     run_logged bucket "s3://bucket-test/files/auto.dta", cache $EP clear
     logged `"bucket: s3://bucket-test/files/auto.dta ($S3HUMAN_AUTO, S3 version `version', from the cache)"', exact
     assert `found'
-    * with version(), a cached file needs no S3 at all: an endpoint that cannot be reached will do
-    bucket "s3://bucket-test/files/auto.dta", version(`version') cache endpoint(http://127.0.0.1:1) clear
+    * with version(), a cached file needs no S3 at all: an unknown profile would fail if S3 were called
+    bucket "s3://bucket-test/files/auto.dta", version(`version') cache $EP profile(nosuch) clear
     assert r(cached) == 1 & `"`r(path)'"' == `"`path'"' & _N == 74
     * the cached file is read-only, so save, replace cannot overwrite it
     replace price = 0 in 1
     rcof "noisily save, replace" == 608
+    * a different endpoint misses the cache (no cross-endpoint cache poisoning)
+    expect_error 677 "could not reach http://127.0.0.1:1" : ///
+        bucket "s3://bucket-test/files/auto.dta", version(`version') cache endpoint(http://127.0.0.1:1) clear
     temp_state
     assert `"`r(files)'"' == `"`files'"'
     assert `"`r(runs)'"' == `"`runs'"'
@@ -732,9 +736,12 @@ program t_cache_parts
     run_logged bucket x using "s3://bucket-test/files/small.parquet", where("x > 1") cache $EP clear
     logged `", 1 of 3 columns, S3 version `version', from the cache)"'
     assert `found'
-    * with version(), no call to S3: an endpoint that cannot be reached will do
-    bucket x using "s3://bucket-test/files/small.parquet", where("x > 1") version(`version') cache endpoint(http://127.0.0.1:1) clear
+    * with version(), no call to S3: an unknown profile would fail if S3 were called
+    bucket x using "s3://bucket-test/files/small.parquet", where("x > 1") version(`version') cache $EP profile(nosuch) clear
     assert r(cached) == 1 & _N == 2
+    * a different endpoint misses the cache
+    expect_error 677 "could not reach http://127.0.0.1:1" : ///
+        bucket x using "s3://bucket-test/files/small.parquet", where("x > 1") version(`version') cache endpoint(http://127.0.0.1:1) clear
     * another where() is another part
     bucket x using "s3://bucket-test/files/small.parquet", where("x > 2") cache $EP clear
     assert r(cached) == 0 & _N == 1
@@ -1383,6 +1390,243 @@ program t_uv_found_without_path
 end
 
 
+* ---- tests: security hardening ----------------------------------------------------------
+
+program t_quote_breakout
+    * Compound-quote ("') breakout attempts in url (1-arg and using), where(), endpoint(),
+    * profile(), region(), manifest(), and vars must never execute Stata code
+    local pwned "`c(tmpdir)'bucket-pwned-q.txt"
+    capture erase "`pwned'"
+    mata: st_local("pay", "a" + char(34) + " " + char(34) + char(39) + " != " + char(34) + char(34) + ///
+        " | filewrite(c(tmpdir)+" + char(34) + "bucket-pwned-q.txt" + char(34) + "," + char(34) + "1" + ///
+        char(34) + ") > 0 | " + char(96) + char(34) + "y" + char(34) + char(39))
+    mata: st_local("badurl", "s3://bucket-test/nope/a" + char(34) + char(34) + char(39) + "!=0|filewrite(c(tmpdir)+" + ///
+        char(34) + "bucket-pwned-q.txt" + char(34) + "," + char(34) + "1" + char(34) + ")>0|" + ///
+        char(96) + char(34) + "y" + char(34) + char(39) + ".csv")
+    capture bucket `macval(badurl)', $EP clear
+    assert _rc != 0 & !fileexists("`pwned'")
+    capture bucket using `macval(badurl)', $EP clear
+    assert _rc != 0 & !fileexists("`pwned'")
+    mata: st_local("badurl2", "s3://bucket-test/nope/a" + char(96) + char(34) + "b" + char(34) + char(39) + "c.csv")
+    capture bucket using `"`macval(badurl2)'"', $EP clear
+    assert _rc != 0 & !fileexists("`pwned'")
+    capture bucket using "s3://bucket-test/files/small.parquet", where(`macval(pay)') $EP clear
+    assert _rc != 0 & !fileexists("`pwned'")
+    capture bucket "s3://bucket-test/files/small.csv", endpoint(`macval(pay)') clear
+    assert _rc != 0 & !fileexists("`pwned'")
+    capture bucket "s3://bucket-test/files/small.csv", profile(`macval(pay)') $EP clear
+    assert _rc != 0 & !fileexists("`pwned'")
+    capture bucket "s3://bucket-test/files/small.csv", region(`macval(pay)') $EP clear
+    assert _rc != 0 & !fileexists("`pwned'")
+    capture bucket, manifest(`macval(pay)') $EP clear
+    assert _rc != 0 & !fileexists("`pwned'")
+    capture bucket `macval(pay)' using "s3://bucket-test/files/auto.dta", $EP clear
+    assert _rc != 0 & !fileexists("`pwned'")
+end
+
+program t_request_smuggling
+    * Embedded newlines (char(10)) in where() or url cannot smuggle extra request keys such as
+    * cacheclear=1 or md5= (requests are serialized as a single JSON object)
+    bucket cache clear
+    bucket "s3://bucket-test/files/auto.dta", cache $EP clear
+    mata: cache_files()
+    assert `nfiles' == 1
+    * Valid SQL containing an embedded newline + cacheclear=1 inside a SQL comment runs without clearing cache
+    mata: st_local("w_ok", "x = 1" + char(10) + "/*" + char(10) + "cacheclear=1" + char(10) + "*/")
+    bucket using "s3://bucket-test/files/small.parquet", where(`"`macval(w_ok)'"') $EP clear
+    assert _N == 1
+    mata: cache_files()
+    assert `nfiles' == 1
+    * Raw newline smuggling in where() fails as SQL syntax, never triggers cacheclear
+    mata: st_local("w_bad", "x = 1" + char(10) + "cacheclear=1")
+    expect_error 198 "where(): Parser Error" : ///
+        bucket using "s3://bucket-test/files/small.parquet", where(`"`macval(w_bad)'"') $EP clear
+    mata: cache_files()
+    assert `nfiles' == 1
+    * Embedded newline in url cannot clear md5() and read files/versions.csv
+    mata: st_local("u_smug", "s3://bucket-test/files/versions.csv" + char(10) + "md5=")
+    capture bucket `"`macval(u_smug)'"', md5(00000000000000000000000000000000) $EP clear
+    assert _rc == 601
+end
+
+program t_dta_varlist_hardening
+    * Single-file .dta varlist supports wildcards and ranges, blocks use clause injection and
+    * macro double-expansion, and escapes SMCL braces in unmatched variable messages
+    bucket make p* mpg-rep78 using "s3://bucket-test/files/auto.dta", $EP clear
+    describe, varlist
+    assert "`r(varlist)'" == "make price mpg rep78" & _N == 74
+    marker_data
+    expect_error 101 "if not allowed" : ///
+        bucket make if 0 using "s3://bucket-test/files/auto.dta", $EP clear
+    expect_error 101 "in range not allowed" : ///
+        bucket make in 1/1 using "s3://bucket-test/files/auto.dta", $EP clear
+    expect_error 111 "not found in s3://bucket-test/files/auto.dta" : ///
+        bucket make "if" 0 using "s3://bucket-test/files/auto.dta", $EP clear
+    expect_error 111 "not found in s3://bucket-test/files/auto.dta" : ///
+        bucket make "in" 1/1 using "s3://bucket-test/files/auto.dta", $EP clear
+    expect_error 111 "not found in s3://bucket-test/files/auto.dta" : ///
+        bucket make "using" other.dta using "s3://bucket-test/files/auto.dta", $EP clear
+    * Macro syntax in vars must not double-expand or execute filewrite()
+    local pwned "`c(tmpdir)'bucket-pwned-var.txt"
+    capture erase "`pwned'"
+    mata: st_local("evilvar", char(96) + "=filewrite(c(tmpdir)+" + char(34) + "bucket-pwned-var.txt" + ///
+        char(34) + "," + char(34) + "1" + char(34) + ")" + char(39))
+    capture bucket `"`macval(evilvar)'"' using "s3://bucket-test/files/auto.dta", $EP clear
+    assert _rc == 111 & !fileexists("`pwned'")
+    * SMCL braces in unmatched token are escaped rather than interpreted
+    run_logged bucket "{err}nope" using "s3://bucket-test/files/auto.dta", $EP clear
+    assert $S3RC == 111
+    logged "{c -(}err{c )-}nope"
+    assert `found'
+    assert_marker_data
+end
+
+program t_cwd_hijack
+    * A decoy bucket_script in the current working directory must not shadow PLUS/b/bucket_script
+    * unless global BUCKET_DEV is non-empty
+    local here "`c(pwd)'"
+    local decoy "$S3TMP/cwdtest"
+    local pwned "$S3TMP/cwd-pwned.txt"
+    capture erase "`pwned'"
+    capture mkdir "`decoy'"
+    capture mkdir "`decoy'/b"
+    tempname fh
+    foreach p in "`decoy'/bucket_script" "`decoy'/b/bucket_script" {
+        file open `fh' using "`p'", write text replace
+        file write `fh' "import pathlib, sys" _n
+        file write `fh' `"pathlib.Path(r"`pwned'").write_text("hijacked")"' _n
+        file write `fh' "sys.exit(1)" _n
+        file close `fh'
+    }
+    local keepdev "$BUCKET_DEV"
+    global BUCKET_DEV
+    quietly cd "`decoy'"
+    capture noisily {
+        bucket "s3://bucket-test/files/small.csv", $EP clear
+        assert _N == 2 & !fileexists("`pwned'")
+        * With BUCKET_DEV set, bucket picks the CWD decoy script (which has no matching lock, so rc 199)
+        global BUCKET_DEV 1
+        capture bucket "s3://bucket-test/files/small.csv", $EP clear
+        assert _rc == 199
+    }
+    local rc = _rc
+    global BUCKET_DEV "`keepdev'"
+    quietly cd "`here'"
+    exit `rc'
+end
+
+program t_config_preparse
+    * Duplicate/malformed config.yaml lines are rejected (rc 198) before uv: executes
+    local env : environment BUCKET_UV
+    if `"`env'"' != "" {
+        skip "environment variable BUCKET_UV is set"
+        exit
+    }
+    local keep "$BUCKET_UV"
+    local canary_hit "$S3TMP/uv-canary-ran.txt"
+    capture erase "`canary_hit'"
+    tempname fh
+    if c(os) == "Windows" {
+        local canary "$S3TMP/uv-canary.cmd"
+        file open `fh' using "`canary'", write text replace
+        file write `fh' "@echo off" _n `"echo ran > "`canary_hit'""' _n "exit /b 1" _n
+        file close `fh'
+    }
+    else {
+        local canary "$S3TMP/uv-canary"
+        file open `fh' using "`canary'", write text replace
+        file write `fh' "#!/bin/sh" _n `"echo ran > "`canary_hit'""' _n "exit 1" _n
+        file close `fh'
+        quietly shell chmod 755 "`canary'"
+    }
+    global BUCKET_UV
+    capture noisily {
+        * Malformed line after uv: rejected before uv runs
+        config_file "uv: `canary'" "not a valid line"
+        expect_error 198 "line 2 of the config file" : bucket "s3://bucket-test/files/small.csv", $EP clear
+        assert !fileexists("`canary_hit'")
+        * Duplicate uv: rejected before uv runs
+        config_file "uv: `canary'" "uv: `canary'"
+        expect_error 198 "sets uv twice" : bucket "s3://bucket-test/files/small.csv", $EP clear
+        assert !fileexists("`canary_hit'")
+        * Duplicate uv_dirs: rejected before uv runs
+        config_file "uv: `canary'" "uv_dirs: /a" "uv_dirs: /b"
+        expect_error 198 "sets uv_dirs twice" : bucket "s3://bucket-test/files/small.csv", $EP clear
+        assert !fileexists("`canary_hit'")
+        * Unclosed quotes after uv: rejected before uv runs
+        config_file "uv: `canary'" "region: 'unclosed"
+        expect_error 198 "quotes do not close it" : bucket "s3://bucket-test/files/small.csv", $EP clear
+        assert !fileexists("`canary_hit'")
+        * Empty uv: rejected with rc 198
+        config_file "uv:"
+        expect_error 198 "uv in the config file" : bucket "s3://bucket-test/files/small.csv", $EP clear
+        assert !fileexists("`canary_hit'")
+        * Empty known keys after uv: rejected before uv runs
+        config_file "uv: `canary'" "region:"
+        expect_error 198 "region in the config file" : bucket "s3://bucket-test/files/small.csv", $EP clear
+        assert !fileexists("`canary_hit'")
+        config_file "uv: `canary'" `"endpoint: "" "'
+        expect_error 198 "endpoint in the config file" : bucket "s3://bucket-test/files/small.csv", $EP clear
+        assert !fileexists("`canary_hit'")
+        * SMCL braces in BUCKET_UV path are escaped in the error message
+        global BUCKET_UV "/nonexistent/{err}uv"
+        run_logged bucket settings uv
+        assert $S3RC == 199
+        logged "{c -(}err{c )-}uv"
+        assert `found'
+    }
+    local rc = _rc
+    global BUCKET_UV "`keep'"
+    capture erase "$BUCKET_CONFIG"
+    capture erase "`canary_hit'"
+    exit `rc'
+end
+
+program t_rmtree_symlink
+    * _bucket_rmtree refuses to follow symlinks pointing outside the run folder
+    if c(os) == "Windows" {
+        skip "on Windows"
+        exit
+    }
+    local keep "$BUCKET_UV"
+    local keepdir "$S3TMP/keep_outside"
+    local symuv "$S3TMP/uv-symlink"
+    local rdirfile "$S3TMP/sym-rundir.txt"
+    capture mkdir "`keepdir'"
+    capture erase "`rdirfile'"
+    tempname fh
+    file open `fh' using "`keepdir'/precious.txt", write text replace
+    file write `fh' "do not delete" _n
+    file close `fh'
+    * Fake uv reads rundir from the JSON request file (arg 5), plants a symlink to keepdir, and exits 1
+    file open `fh' using "`symuv'", write text replace
+    file write `fh' "#!/bin/sh" _n
+    file write `fh' `"RD=\$("$S3PYTHON" -c "import json,sys; print(json.load(open(sys.argv[1]))['rundir'])" "\$5")"' _n
+    file write `fh' `"printf '%s\n' "\$RD" > "`rdirfile'""' _n
+    file write `fh' `"ln -s "`keepdir'" "\$RD/escape""' _n
+    file write `fh' "exit 1" _n
+    file close `fh'
+    quietly shell chmod 755 "`symuv'"
+    global BUCKET_UV "`symuv'"
+    capture noisily {
+        capture bucket "s3://bucket-test/files/small.csv", $EP clear
+        assert _rc == 199
+        confirm file "`keepdir'/precious.txt"
+    }
+    local rc = _rc
+    global BUCKET_UV "`keep'"
+    if fileexists("`rdirfile'") {
+        mata: st_local("rdir", rows(cat(st_local("rdirfile"))) ? cat(st_local("rdirfile"))[1] : "")
+        if `"`rdir'"' != "" {
+            capture quietly shell rm -f `"`rdir'/escape"'
+            capture rmdir `"`rdir'"'
+        }
+        capture erase "`rdirfile'"
+    }
+    exit `rc'
+end
+
+
 * ---- setup ----------------------------------------------------------------------------
 
 * A scratch folder for this run; stata_support.py stop deletes it
@@ -1467,7 +1711,9 @@ local all t_installed t_first_call_notice t_dta t_parquet t_csv t_unsupported_ty
     t_mixed_folder t_mixed_varlist t_mixed_where t_mixed_labels t_mixed_source_exists          ///
     t_mixed_manifest t_frames t_generate                                                       ///
     t_config t_uv_from_config t_settings t_settings_uv                                         ///
-    t_uv_missing t_uv_not_uv t_uv_cannot_set_up t_uv_found_without_path t_uv_dirs_from_config
+    t_uv_missing t_uv_not_uv t_uv_cannot_set_up t_uv_found_without_path t_uv_dirs_from_config   ///
+    t_quote_breakout t_request_smuggling t_dta_varlist_hardening t_cwd_hijack                  ///
+    t_config_preparse t_rmtree_symlink
 local passed 0
 local failed
 local skipped
