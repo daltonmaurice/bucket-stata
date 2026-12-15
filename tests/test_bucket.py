@@ -1,4 +1,6 @@
 import hashlib
+import io
+import json
 import ntpath
 import os
 import stat
@@ -8,6 +10,7 @@ import time
 from pathlib import Path
 
 import boto3
+import botocore.exceptions as bx
 import duckdb
 import pytest
 from botocore.stub import Stubber
@@ -663,19 +666,23 @@ def test_a_cache_hit_fetches_nothing(s3, bucket, endpoint, tmp_path, s3_calls):
     s3_calls.clear()
     first = script.run(request)
     assert (first["cached"], first["fetched"]) == (0, 5) and ("GET", "/vers/d/x.dta") in s3_calls
-    assert first["dest"] == script.cache_path(str(tmp_path / "cache"), "vers", "d/x.dta", put["VersionId"])
+    assert first["dest"] == script.cache_path(str(tmp_path / "cache"), "vers", "d/x.dta", put["VersionId"], endpoint=endpoint)
     # the latest version, cached: S3 is asked which version that is, and sends nothing
     s3_calls.clear()
     second = script.run(request)
     assert s3_calls == [("HEAD", "/vers/d/x.dta")]
     assert (second["cached"], second["fetched"], second["size"], second["dest"]) == (1, 0, 5, first["dest"])
     assert second["summary"] == f"bucket: s3://vers/d/x.dta (5 B, S3 version {put['VersionId']}, from the cache)"
-    # a version, cached: no request at all, even to an endpoint that cannot be reached
+    # a version, cached: no request at all (even with an unknown profile, which would fail if S3 were called)
     s3_calls.clear()
-    third = script.run(dict(request, version=put["VersionId"], endpoint="http://127.0.0.1:1"))
+    third = script.run(dict(request, version=put["VersionId"], profile="nosuch"))
     assert s3_calls == []
     assert (third["cached"], third["size"], third["version"], third["dest"]) == (1, 5, put["VersionId"], first["dest"])
     assert not (tmp_path / "run").exists() and Path(first["dest"]).read_bytes() == b"12345"
+    # a different endpoint misses the cache (no cross-endpoint cache poisoning)
+    with pytest.raises(BucketError) as info:
+        script.run(dict(request, version=put["VersionId"], endpoint="http://127.0.0.1:1"))
+    assert info.value.rc == 677
 
 
 def test_a_cached_file_is_read_only(s3, bucket, endpoint, tmp_path):
@@ -688,7 +695,7 @@ def test_a_cached_file_is_read_only(s3, bucket, endpoint, tmp_path):
 def test_only_the_user_can_read_the_cache(s3, bucket, endpoint, tmp_path):
     put = s3.put_object(Bucket=bucket, Key="d/x.dta", Body=b"12345")
     result = script.run(_request(tmp_path, endpoint, url="s3://vers/d/x.dta", cache="1"))
-    cache_id = script.cache_id("vers", "d/x.dta", put["VersionId"])
+    cache_id = script.cache_id("vers", "d/x.dta", put["VersionId"], endpoint=endpoint)
     assert stat.S_IMODE(os.stat(tmp_path / "cache").st_mode) == 0o700  # the cache folder bucket made
     assert stat.S_IMODE(os.stat(tmp_path / "cache" / cache_id).st_mode) == 0o700
     assert stat.S_IMODE(os.stat(result["dest"]).st_mode) == 0o400
@@ -703,7 +710,7 @@ def test_only_the_user_can_read_the_cache(s3, bucket, endpoint, tmp_path):
 def test_the_cache_never_serves_a_partial_file(s3, bucket, endpoint, tmp_path, monkeypatch, object_gets):
     put = s3.put_object(Bucket=bucket, Key="x.dta", Body=b"0123456789")
     request = _request(tmp_path, endpoint, url="s3://vers/x.dta", cache="1")
-    path = Path(script.cache_path(str(tmp_path / "cache"), "vers", "x.dta", put["VersionId"]))
+    path = Path(script.cache_path(str(tmp_path / "cache"), "vers", "x.dta", put["VersionId"], endpoint=endpoint))
     real_download = script.download
 
     dests = []
@@ -759,7 +766,7 @@ def test_a_dta_read_with_a_varlist_caches_the_whole_file(s3, bucket, endpoint, t
     # Stata's use applies the varlist; the download is the whole file, so the cache keeps it
     put = s3.put_object(Bucket=bucket, Key="x.dta", Body=b"12345")
     result = script.run(_request(tmp_path, endpoint, url="s3://vers/x.dta", cache="1", usingform="1", vars="make"))
-    assert result["cached"] == 0 and result["dest"] == script.cache_path(str(tmp_path / "cache"), "vers", "x.dta", put["VersionId"])
+    assert result["cached"] == 0 and result["dest"] == script.cache_path(str(tmp_path / "cache"), "vers", "x.dta", put["VersionId"], endpoint=endpoint)
     assert script.run(_request(tmp_path, endpoint, url="s3://vers/x.dta", cache="1", usingform="1", vars="price"))["cached"] == 1
 
 
@@ -1194,9 +1201,13 @@ def test_a_manifest_of_versions_read_from_the_cache_needs_no_s3(s3, bucket, endp
         first = script.run(_request(tmp_path, endpoint, manifest=path, cache="1", **fields))
         assert first["cached"] == 0
         s3_calls.clear()
-        again = script.run(_request(tmp_path, "http://127.0.0.1:1", manifest=path, cache="1", **fields))
+        again = script.run(_request(tmp_path, endpoint, manifest=path, cache="1", profile="nosuch", **fields))
         assert s3_calls == [] and again["cached"] == 1 and again["fetched"] == 0 and again["size"] == first["size"]
         assert sorted(_rows(again["dest"])) == sorted(_rows(first["dest"]))
+        # a different endpoint misses the cache
+        with pytest.raises(BucketError) as info:
+            script.run(_request(tmp_path, "http://127.0.0.1:1", manifest=path, cache="1", **fields))
+        assert info.value.rc == 677
 
 
 @pytest.mark.parametrize("fields, text", [
@@ -1234,10 +1245,14 @@ def test_part_of_a_file_is_cached_by_version_varlist_and_where(s3, bucket, endpo
     assert _rows(second["dest"]) == [("b", 2), ("c", 3)]
     assert second["summary"] == (f"bucket: s3://vers/x.parquet ({script.human_size(first['size'])} file, 2 of 3 columns, "
                                  f"S3 version {put['VersionId']}, from the cache)")
-    # with version(), no request at all
+    # with version(), no request at all (unknown profile would fail if S3 were called)
     s3_calls.clear()
-    assert script.run(dict(request, version=put["VersionId"], endpoint="http://127.0.0.1:1"))["cached"] == 1
+    assert script.run(dict(request, version=put["VersionId"], profile="nosuch"))["cached"] == 1
     assert s3_calls == []
+    # a different endpoint misses the cache
+    with pytest.raises(BucketError) as info:
+        script.run(dict(request, version=put["VersionId"], endpoint="http://127.0.0.1:1"))
+    assert info.value.rc == 677
     # the same varlist and where(), typed another way, are the same; others are not
     assert script.run(dict(request, vars=" s  x s ", where="x > 1"))["cached"] == 1
     assert script.run(dict(request, vars="x s"))["cached"] == 0
@@ -1480,7 +1495,7 @@ def test_mintds_config_its_endpoint_key_and_profile_can_be_set(aws_home, bucket_
     # MINTD_CONFIG_DIR, an environment variable, comes before the config file
     _mintd(aws_home, "https://s3.example.org")
     monkeypatch.setenv("MINTD_CONFIG_DIR", str(aws_home / "mintd"))
-    assert _mintd_defaults() == ("", "lab")  # mintd's own config has no s3_endpoint
+    assert _mintd_defaults() == ("", "")  # mintd's own config has no s3_endpoint, so no profile either
 
 
 def test_the_aws_files_can_be_set_in_the_config_file(s3, bucket, endpoint, aws_home, bucket_settings, monkeypatch,
@@ -1616,13 +1631,17 @@ def test_dta_and_csv_files_are_cached_and_pinned(s3, bucket, endpoint, tmp_path,
     first = script.run(_request(tmp_path, endpoint, manifest=path, cache="1"))
     assert first["cached"] == 0 and first["fetched"] == sum(sizes.values())
     dta = first["parts"][1]
-    assert dta["path"] == script.cache_path(str(tmp_path / "cache"), "vers", "mix/b.dta", versions["mix/b.dta"])
+    assert dta["path"] == script.cache_path(str(tmp_path / "cache"), "vers", "mix/b.dta", versions["mix/b.dta"], endpoint=endpoint)
     assert Path(dta["path"]).read_bytes() == _dta_header(118, 3, 2)  # the version the manifest names
     # each file at its version, from the cache: no call to S3
     s3_calls.clear()
-    again = script.run(_request(tmp_path, "http://127.0.0.1:1", manifest=path, cache="1"))
+    again = script.run(_request(tmp_path, endpoint, manifest=path, cache="1", profile="nosuch"))
     assert s3_calls == [] and (again["cached"], again["fetched"], again["size"]) == (1, 0, first["size"])
     assert again["summary"].endswith(", from the cache)")
+    # a different endpoint misses the cache
+    with pytest.raises(BucketError) as info:
+        script.run(_request(tmp_path, "http://127.0.0.1:1", manifest=path, cache="1"))
+    assert info.value.rc == 677
 
 
 def test_a_dta_files_md5_in_a_manifest_is_checked(s3, bucket, endpoint, tmp_path):
@@ -1679,3 +1698,500 @@ def test_generate_names_the_column_that_says_which_file_each_row_came_from(s3, b
     assert script.run(cached)["cached"] == 1
     other = script.run(dict(cached, generate=""))
     assert other["cached"] == 0 and _columns(other["path"])[-1] == "_source"
+
+
+# ---- security hardening --------------------------------------------------------------------
+
+
+def test_json_request_keeps_newlines_quotes_and_blocks_field_smuggling(tmp_path):
+    smuggled_where = "x = 1\nmd5=\ncacheclear=1\r\n\"quoted\"\\path\u2028café\x00\x07"
+    payload = {
+        "url": "s3://b/k\nmd5=deadbeef.parquet",
+        "where": smuggled_where,
+        "md5": "0" * 32,
+        "cacheclear": "0",
+    }
+    req = tmp_path / "req.json"
+    req.write_text(json.dumps(payload, ensure_ascii=False) + "\n", encoding="utf-8")
+    parsed = script.read_request(str(req))
+    assert parsed == payload
+    assert parsed["md5"] == "0" * 32
+    assert parsed["cacheclear"] == "0"
+    assert parsed["where"] == smuggled_where
+
+    # malformed JSON or non-string values are rejected with rc 198
+    for bad in ("{not valid json", '{"url": 123}', '{"url": ["a"]}', '{"a": null}'):
+        req.write_text(bad, encoding="utf-8")
+        with pytest.raises(BucketError) as info:
+            script.read_request(str(req))
+        assert info.value.rc == 198
+
+
+def test_duckdb_hardening_blocks_local_reads_urls_and_config_changes(tmp_path):
+    raw = tmp_path / "data.parquet"
+    duckdb.execute(f"COPY ({SMALL}) TO '{raw}' (FORMAT parquet)")
+    secret = tmp_path / "secret.txt"
+    secret.write_text("TOP_SECRET_VALUE\n", encoding="utf-8")
+    secret_sql = str(secret).replace("'", "''")
+
+    # _connect locks configuration and disables external access / extension loading
+    duck, fsspec = script._engine()
+    con = script._connect(duck, script._sources(fsspec, None, [str(raw)]), allowed_paths=(str(tmp_path / "out.parquet"),))
+    try:
+        for stmt in (
+            "SET autoinstall_known_extensions = true",
+            "SET autoload_known_extensions = true",
+            "SET allow_community_extensions = true",
+            "SET enable_external_access = true",
+        ):
+            with pytest.raises(duckdb.Error):
+                con.execute(stmt)
+    finally:
+        con.close()
+
+    # where() cannot read local files via read_text/read_csv or fetch remote httpfs URLs
+    attempts = [
+        f"x = 1 AND length(read_text('{secret_sql}')) > 0",
+        f"x IN (SELECT 1 FROM read_csv('{secret_sql}'))",
+        "x IN (SELECT 1 FROM read_parquet('https://example.invalid/data.parquet'))",
+    ]
+    for i, expr in enumerate(attempts):
+        dest = tmp_path / f"out_{i}.parquet"
+        with pytest.raises(BucketError) as info:
+            script.query([str(raw)], str(dest), ["x"], expr, url="s3://b/data.parquet")
+        assert info.value.rc in (111, 198)
+        assert "TOP_SECRET_VALUE" not in str(info.value)
+        assert not dest.exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX modes, ownership, and symlinks")
+def test_cache_dir_and_temp_file_symlink_and_ownership_checks(tmp_path, monkeypatch):
+    cachedir = tmp_path / "cache"
+    cachedir.mkdir(mode=0o700)
+    cid = script.cache_id("b", "k.dta", "v1", endpoint="https://store.example")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+
+    # symlink as cache entry folder: rejected for both reads and writes
+    (cachedir / cid).symlink_to(outside)
+    assert not script._verify_cache_dir(str(cachedir), cid)
+    with pytest.raises(BucketError) as info:
+        script._cache_folder(str(cachedir), cid)
+    assert info.value.rc == 672
+    (cachedir / cid).unlink()
+
+    # symlink as .bucket-cache marker: refused without overwriting target
+    (cachedir / cid).mkdir(mode=0o700)
+    target = outside / "precious.txt"
+    target.write_text("keep")
+    (cachedir / cid / script.CACHE_MARKER).symlink_to(target)
+    with pytest.raises(BucketError) as info:
+        script._cache_folder(str(cachedir), cid)
+    assert info.value.rc == 672
+    assert target.read_text() == "keep"
+    (cachedir / cid / script.CACHE_MARKER).unlink()
+
+    # foreign-owned cache directory: rejected by _verify_cache_dir and _cache_folder
+    monkeypatch.setattr(os, "getuid", lambda: os.stat(cachedir / cid).st_uid + 1)
+    assert not script._verify_cache_dir(str(cachedir), cid)
+    with pytest.raises(BucketError) as info:
+        script._cache_folder(str(cachedir), cid)
+    assert info.value.rc == 672
+    monkeypatch.undo()
+
+    # symlink as rundir is rejected by run()
+    run_link = tmp_path / "run_link"
+    run_link.symlink_to(outside)
+    with pytest.raises(BucketError) as info:
+        script.run({"rundir": str(run_link), "settings": "1"})
+    assert info.value.rc == 672
+
+    # symlink as result file is rejected by write_result() and main() without clobbering target
+    res_link = tmp_path / "res_link.do"
+    res_link.symlink_to(target)
+    with pytest.raises(BucketError) as info:
+        script.write_result(str(res_link), {"rc": 0})
+    assert info.value.rc == 672
+    assert target.read_text() == "keep"
+    req_file = tmp_path / "req.json"
+    req_file.write_text('{"settings":"1"}\n', encoding="utf-8")
+    assert script.main(["bucket_script", str(req_file), str(res_link)]) == 1
+    assert target.read_text() == "keep"
+
+    # symlink as request file is rejected by main()
+    req_link = tmp_path / "req_link.json"
+    req_link.symlink_to(req_file)
+    real_res = tmp_path / "real_res.do"
+    real_res.write_text("")
+    assert script.main(["bucket_script", str(req_link), str(real_res)]) == 0
+    assert 'local s3rc : display "672"' in real_res.read_text()
+
+
+def test_part_sidecar_atomic_concurrent_write_and_corrupt_miss(tmp_path):
+    raw = tmp_path / "small.parquet"
+    duckdb.execute(f"COPY ({SMALL}) TO '{raw}' (FORMAT parquet)")
+    cachedir = tmp_path / "cache"
+    cid = script.part_cache_id([("b", "x.parquet", "v1")], ["x"], "x > 1", endpoint="https://store.example")
+    path = script._in_cache(str(cachedir), cid, "b", "x.parquet")
+    sidecar_meta = {"size": raw.stat().st_size}
+
+    # two concurrent writers atomically populate the part cache and sidecar
+    barrier = threading.Barrier(2, timeout=15)
+    errors = []
+
+    def worker(i):
+        try:
+            barrier.wait()
+            script.query_into_cache([str(raw)], str(cachedir), cid, path, sidecar_meta, ["x"], "x > 1",
+                                    client=None, keys=None, url="s3://b/x.parquet",
+                                    scratch=str(tmp_path / f"scratch_{i}"))
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert errors == []
+    sidecar_path = cachedir / cid / script.PART_SIDECAR
+    assert sidecar_path.is_file()
+    assert not list((cachedir / cid).glob(".bucket-part.*.tmp"))
+    if os.name != "nt":
+        assert stat.S_IMODE(sidecar_path.stat().st_mode) == 0o600
+    loaded = script.part_from_cache(str(cachedir), cid, path)
+    assert loaded is not None and loaded["size"] == raw.stat().st_size and loaded["columns_in_file"] == 3
+
+    # corrupt JSON or invalid field types gracefully produce a cache miss (None)
+    bad_sidecars = [
+        "{not json",
+        "[]",
+        json.dumps({"size": True, "columns_in_file": 3, "notes": [], "matched": []}),
+        json.dumps({"size": "5", "columns_in_file": 3, "notes": [], "matched": []}),
+        json.dumps({"size": 5, "columns_in_file": False, "notes": [], "matched": []}),
+        json.dumps({"size": 5, "columns_in_file": 3, "notes": "not-a-list", "matched": []}),
+        json.dumps({"size": 5, "columns_in_file": 3, "notes": [1], "matched": []}),
+        json.dumps({"size": 5, "columns_in_file": 3, "notes": [], "matched": [2]}),
+    ]
+    for content in bad_sidecars:
+        sidecar_path.write_text(content, encoding="utf-8")
+        assert script.part_from_cache(str(cachedir), cid, path) is None
+
+    if os.name != "nt":
+        # symlinked sidecar or cached file also misses cleanly
+        real_sidecar = tmp_path / "real_sidecar.json"
+        real_sidecar.write_text(json.dumps({"size": 5, "columns_in_file": 3, "notes": [], "matched": []}))
+        sidecar_path.unlink()
+        sidecar_path.symlink_to(real_sidecar)
+        assert script.part_from_cache(str(cachedir), cid, path) is None
+
+
+def test_cross_host_cache_isolation(aws_home, tmp_path, monkeypatch):
+    # cache_id and part_cache_id differ across hosts, while normalizing case/trailing slash/userinfo
+    id_a = script.cache_id("b", "k.dta", "v1", endpoint="https://store-a.example")
+    id_b = script.cache_id("b", "k.dta", "v1", endpoint="https://store-b.example")
+    id_a_norm = script.cache_id("b", "k.dta", "v1", endpoint="HTTPS://user:pw@STORE-A.EXAMPLE/")
+    assert id_a != id_b
+    assert id_a == id_a_norm
+
+    pid_a = script.part_cache_id([("b", "k.parquet", "v1")], ["x"], "x > 1", endpoint="https://store-a.example")
+    pid_b = script.part_cache_id([("b", "k.parquet", "v1")], ["x"], "x > 1", endpoint="https://store-b.example")
+    assert pid_a != pid_b
+
+    # _cache_endpoint resolves explicit host, env vars, profile endpoint_url, or default AWS
+    (aws_home / "config").write_text("[profile custom]\nregion = us-east-1\nendpoint_url = https://PROFILE.EXAMPLE/\n")
+    cfg = script.Config({})
+    assert script._cache_endpoint(cfg, "https://Explicit.Example/", "") == "https://explicit.example"
+    assert script._cache_endpoint(cfg, "", "custom") == "https://profile.example"
+    assert script._cache_endpoint(cfg, "", "") == "https://s3.amazonaws.com"
+    monkeypatch.setenv("AWS_ENDPOINT_URL_S3", "https://Env.Example/")
+    assert script._cache_endpoint(cfg, "", "") == "https://env.example"
+    monkeypatch.delenv("AWS_ENDPOINT_URL_S3")
+
+    # runtime isolation: cached file for store-a hits offline on store-a, misses on store-b
+    cachedir = tmp_path / "cache"
+    cid_a = script.cache_id("b", "x.csv", "v1", endpoint="https://store-a.example")
+    path_a = Path(script.cache_path(str(cachedir), "b", "x.csv", "v1", endpoint="https://store-a.example"))
+    script._cache_folder(str(cachedir), cid_a)
+    path_a.parent.mkdir(parents=True, exist_ok=True)
+    path_a.write_bytes(b"a\n1\n")
+
+    calls = []
+
+    def fail_if_called(*args, **kwargs):
+        calls.append(args)
+        raise RuntimeError("network should not be called on cache hit")
+
+    monkeypatch.setattr(script, "make_client", fail_if_called)
+    hit = script.run({"url": "s3://b/x.csv", "version": "v1", "cache": "1", "endpoint": "https://store-a.example",
+                      "profile": "nosuch", "rundir": str(tmp_path / "run"), "g_cache": str(cachedir)})
+    assert hit["cached"] == 1 and hit["dest"] == str(path_a) and calls == []
+
+    # switching to store-b must miss the cache and try to contact store-b
+    with pytest.raises(BucketError):
+        script.run({"url": "s3://b/x.csv", "version": "v1", "cache": "1", "endpoint": "https://store-b.example",
+                    "rundir": str(tmp_path / "run2"), "g_cache": str(cachedir)})
+    assert len(calls) == 1 and calls[0][0] == "https://store-b.example"
+
+
+def test_redact_url_and_explain_strip_credentials_query_and_fragment():
+    assert script._redact_url("https://user:p@ss/word@store.example/bucket?X-Amz-Signature=abc#frag") == \
+        "https://store.example/bucket"
+    assert script._redact_url("https://user:a/b/c@store.example:9000/p/q?k=1&m=2#top") == \
+        "https://store.example:9000/p/q"
+    assert script._redact_url("http://user:pw@127.0.0.1:9000/?token=secret#h") == \
+        "http://127.0.0.1:9000/"
+    assert script._redact_url("https://store.example/path?sig=1#frag") == "https://store.example/path"
+    assert script._redact_url("https://host/path?email=a@b.com") == "https://host/path"
+    assert script._redact_url("https://host:9000/path?email=a@b.com#sec@1") == "https://host:9000/path"
+    assert script._redact_url("https://[::1]:9000/path?email=a@b.com") == "https://[::1]:9000/path"
+    # passwords containing '?' or '#' must not leak 'user:<prefix>'
+    assert script._redact_url("https://user:s?cr@s3.wasabisys.com/bucket") == \
+        "https://s3.wasabisys.com/bucket"
+    assert script._redact_url("https://user:s#cr@s3.wasabisys.com/bucket") == \
+        "https://s3.wasabisys.com/bucket"
+    assert script._redact_url("https://user:?cr@s3.wasabisys.com/bucket") == \
+        "https://s3.wasabisys.com/bucket"
+    assert script._redact_url("https://user:s?cr@s3.wasabisys.com:9000/bucket?sig=secret#frag") == \
+        "https://s3.wasabisys.com:9000/bucket"
+    assert script._redact_url("https://user:s#cr@[::1]:9000/bucket?sig=secret#frag") == \
+        "https://[::1]:9000/bucket"
+    # invalid IPv6 brackets in password hitting urlsplit ValueError branch
+    assert script._redact_url("https://user:s[?cr@s3.wasabisys.com/bucket?sig=secret#frag") == \
+        "https://s3.wasabisys.com/bucket"
+    assert script._redact_url("https://user:s[#cr@s3.wasabisys.com/bucket") == \
+        "https://s3.wasabisys.com/bucket"
+    assert script._redact_url("") == ""
+
+    for bad_raw in (
+        "https://alice:s?cr@store.example/p?sig=TOPSECRET#frag",
+        "https://alice:s#cr@store.example/p?sig=TOPSECRET#frag",
+    ):
+        with pytest.raises(BucketError) as bad_info:
+            script._check("endpoint", bad_raw, "config file")
+        assert bad_info.value.rc == 198
+        assert "alice" not in str(bad_info.value) and "https://store.example/p" in str(bad_info.value)
+        err = script.explain(RuntimeError(f"failed {bad_raw}"), "s3://b/x.dta", endpoint=bad_raw)
+        assert "alice" not in str(err) and "https://store.example/p" in str(err)
+
+    raw = "https://alice:p@ss/word@store.example/p?X-Amz-Signature=TOPSECRET#frag"
+    # explain() redacts both endpoint argument and any URLs inside the exception text
+    for exc in (
+        bx.EndpointConnectionError(endpoint_url=raw, error="refused"),
+        ValueError(f"Invalid endpoint: {raw}"),
+        bx.BotoCoreError(),
+        RuntimeError(f"failed talking to {raw}"),
+    ):
+        err = script.explain(exc, "s3://b/x.dta", endpoint=raw)
+        msg = str(err)
+        for secret in ("alice", "p@ss", "word", "TOPSECRET", "#frag"):
+            assert secret not in msg
+        if not isinstance(exc, bx.BotoCoreError):
+            assert "https://store.example/p" in msg
+
+    # _check("endpoint", ...) rejects embedded credentials/query/fragment and redacts them
+    with pytest.raises(BucketError) as info:
+        script._check("endpoint", raw, "config file")
+    assert info.value.rc == 198
+    for secret in ("alice", "p@ss", "word", "TOPSECRET", "#frag"):
+        assert secret not in str(info.value)
+
+
+def test_mintd_defaults_require_valid_host_before_returning_profile(aws_home):
+    # [mintd] profile exists in credentials, but mintd's config omits storage_endpoint -> no profile
+    (aws_home / "mintd").mkdir(exist_ok=True)
+    with open(aws_home / "credentials", "a") as f:
+        f.write("[mintd]\naws_access_key_id = testing\naws_secret_access_key = testing\n")
+    (aws_home / "mintd" / "config.yaml").write_text("registry_url: https://example.org/registry\n")
+    assert _mintd_defaults() == ("", "")
+
+    # blank storage_endpoint -> no profile either
+    (aws_home / "mintd" / "config.yaml").write_text("storage_endpoint: '   '\n")
+    assert _mintd_defaults() == ("", "")
+
+    # invalid storage_endpoint in mintd's config is rejected with rc 198 (and credentials redacted)
+    (aws_home / "mintd" / "config.yaml").write_text("storage_endpoint: not-a-url\n")
+    with pytest.raises(BucketError) as info:
+        _mintd_defaults()
+    assert info.value.rc == 198 and "not a URL" in str(info.value)
+
+    (aws_home / "mintd" / "config.yaml").write_text("storage_endpoint: https://user:secretpw@store.example\n")
+    with pytest.raises(BucketError) as info:
+        _mintd_defaults()
+    assert info.value.rc == 198 and "secretpw" not in str(info.value)
+
+
+@pytest.mark.parametrize("bad_opts", [
+    'where("x > 1")"\' clear',
+    "where({a})",
+    "where(a})",
+    "where(`x')",
+    "where($HOME)",
+    "where(a\\b)",
+    "where(a\nb)",
+    "where(a\rb)",
+    "where(a\x00b)",
+    "where(a\x7fb)",
+])
+def test_listing_omits_links_for_unsafe_opts(bad_opts):
+    files = [S3Object("b", "d/a.parquet", 10), S3Object("b", "d/b.parquet", 20)]
+    lines = script.listing_smcl("s3://b/d/", files, False, "bucket", bad_opts)
+    assert all("{stata" not in line for line in lines)
+    assert lines[0].startswith("  a.parquet") and lines[1].startswith("  b.parquet")
+
+
+@pytest.mark.parametrize("bad_cmd", [
+    'bucket "x"', "bucket `x'", "bucket $x", "bucket a\\b", "bucket {x}", "bucket x\ny",
+])
+def test_listing_omits_links_for_unsafe_command(bad_cmd):
+    files = [S3Object("b", "d/a.parquet", 10)]
+    lines = script.listing_smcl("s3://b/d/", files, False, bad_cmd, 'where("x > 1") clear')
+    assert all("{stata" not in line for line in lines)
+
+
+def test_listing_allows_double_quotes_in_where_option():
+    files = [S3Object("b", "d/a.parquet", 10)]
+    lines = script.listing_smcl("s3://b/d/", files, False, "bucket", 'where("x > 1") clear')
+    assert lines[0].startswith('  {stata `"bucket "s3://b/d/a.parquet", where("x > 1") clear"\':a.parquet}')
+
+
+def test_safe_name_strips_control_chars_and_windows_reserved_names():
+    # control chars stripped on Unix as well as Windows
+    assert script._safe_name("a\nb\rc\x00d\x1fe\x7f.csv", windows=False) == "a_b_c_d_e_.csv"
+    assert script._safe_name("a\nb\rc\x00d\x1fe\x7f.csv", windows=True) == "a_b_c_d_e_.csv"
+    # Windows reserved device names (with or without extensions/trailing spaces/mixed case) are prefixed
+    for raw, expected in [
+        ("CON", "_CON"),
+        ("nul.csv", "_nul.csv"),
+        ("NUL.csv", "_NUL.csv"),
+        ("COM1.parquet", "_COM1.parquet"),
+        ("lpt9.dta", "_lpt9.dta"),
+        ("PRN .txt", "_PRN .txt"),
+        ("aux", "_aux"),
+        ("normal.csv", "normal.csv"),
+    ]:
+        assert script._safe_name(raw, windows=True) == expected
+    # on Unix, CON/NUL are ordinary file names
+    assert script._safe_name("CON", windows=False) == "CON"
+
+
+def test_read_range_rejects_non_206_and_oversized_responses_without_oom():
+    _, fsspec = script._engine()
+    obj = S3Object("b", "big.parquet", 1000, "v1")
+
+    # non-206 response for a partial range request is rejected without reading the full stream
+    class Non206Body:
+        def __init__(self):
+            self.read_calls = []
+            self.closed = False
+
+        def read(self, n=-1):
+            self.read_calls.append(n)
+            return b"x" * 1000
+
+        def close(self):
+            self.closed = True
+
+    body1 = Non206Body()
+
+    class FakeClient200:
+        def get_object(self, **kwargs):
+            return {"Body": body1, "ContentLength": 1000, "ResponseMetadata": {"HTTPStatusCode": 200}}
+
+    src1 = script._sources(fsspec, FakeClient200(), [obj])
+    with pytest.raises(BucketError) as info:
+        src1.read_range(0, 10, 50)
+    assert info.value.rc == 677 and "HTTP 200" in str(info.value)
+    assert body1.closed and body1.read_calls == []
+
+    # 206 response returning more bytes than requested reads at most length+1 bytes and errors
+    class OversizedBody:
+        def __init__(self):
+            self.read_calls = []
+            self.closed = False
+
+        def read(self, n=-1):
+            self.read_calls.append(n)
+            return b"x" * (n if n >= 0 else 10_000_000)
+
+        def close(self):
+            self.closed = True
+
+    body2 = OversizedBody()
+
+    class FakeClientBig:
+        def get_object(self, **kwargs):
+            return {"Body": body2, "ContentLength": 50, "ResponseMetadata": {"HTTPStatusCode": 206}}
+
+    src2 = script._sources(fsspec, FakeClientBig(), [obj])
+    with pytest.raises(BucketError) as info:
+        src2.read_range(0, 10, 50)
+    assert info.value.rc == 677 and "more than the 50 bytes requested" in str(info.value)
+    assert body2.closed and body2.read_calls == [51]
+
+
+def test_download_passes_ifmatch_on_unversioned_object(tmp_path):
+    client = boto3.client("s3", region_name="us-east-1", aws_access_key_id="x", aws_secret_access_key="x")
+    stub = Stubber(client)
+    stub.activate()
+    stub.add_response(
+        "get_object",
+        {"Body": io.BytesIO(b"hello world")},
+        {"Bucket": "plain", "Key": "d/x.dta", "IfMatch": '"abc123"'},
+    )
+    dest = tmp_path / "x.dta"
+    obj = S3Object("plain", "d/x.dta", 11, version_id="", etag='"abc123"')
+    script.download(client, obj, str(dest))
+    stub.assert_no_pending_responses()
+    assert dest.read_bytes() == b"hello world"
+
+
+def test_dta_shape_handles_truncated_headers_without_crashing(tmp_path):
+    truncated_cases = [
+        b"<stata_dta><header><release>118</release><byteorder>LSF</byteorder><K>",
+        b"<stata_dta><header><release>118</release><byteorder>LSF</byteorder><K>\x01",
+        b"<stata_dta><header><release>118</release><byteorder>LSF</byteorder><K>\x01\x00</K><N>\x01\x02",
+        b"<stata_dta><header><release>119</release><byteorder>MSF</byteorder><K>\x00\x01",
+        b"<stata_dta><header><release>117</release><byteorder>LSF</byteorder><K>\x01\x00</K><N>",
+    ]
+    for i, raw in enumerate(truncated_cases):
+        p = tmp_path / f"trunc_{i}.dta"
+        p.write_bytes(raw)
+        assert script.dta_shape(str(p)) is None
+
+
+def test_list_all_caps_excessive_object_counts(monkeypatch):
+    monkeypatch.setattr(script, "MAX_FOLDER_FILES", 5)
+
+    class FakePaginator:
+        def paginate(self, **kwargs):
+            yield {"Contents": [{"Key": f"d/{i}.parquet", "Size": 1} for i in range(4)]}
+            yield {"Contents": [{"Key": "d/sub/", "Size": 0}, {"Key": "d/4.parquet", "Size": 1},
+                                {"Key": "d/5.parquet", "Size": 1}]}
+
+    class FakeClient:
+        def get_paginator(self, name):
+            assert name == "list_objects_v2"
+            return FakePaginator()
+
+    with pytest.raises(BucketError) as info:
+        script.list_all(FakeClient(), "b", "d/")
+    assert info.value.rc == 198 and "holds more than 5 files" in str(info.value)
+
+
+def test_aws_profile_percent_signs_without_interpolation(tmp_path):
+    cfg = tmp_path / "config"
+    cfg.write_text(
+        "[profile pct]\n"
+        "endpoint_url = https://example.com/%20bar\n"
+        "[profile interp]\n"
+        "secret = LEAKED\n"
+        "endpoint_url = https://example.com/%(secret)s\n"
+    )
+    assert script._profile_endpoint(str(cfg), "pct") == "https://example.com/%20bar"
+    assert script._profile_endpoint(str(cfg), "interp") == "https://example.com/%(secret)s"
+
+    creds = tmp_path / "credentials"
+    creds.write_text("[pct]\naws_access_key_id = a%20b\naws_secret_access_key = %(bad\n")
+    assert script._has_profile(str(creds), "pct") is True
+    assert script._has_profile(str(creds), "missing") is False

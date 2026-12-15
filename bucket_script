@@ -1,4 +1,4 @@
-#!/usr/bin/env -S uv run --script
+#!/usr/bin/env -S uv run --locked --script
 # /// script
 # requires-python = ">=3.11"
 # dependencies = ["boto3", "duckdb", "fsspec", "pyyaml"]
@@ -36,6 +36,7 @@ import traceback
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from urllib.parse import urlsplit, urlunsplit
 
 RC_EXISTS = 110      # variable already defined: the files have a column _source of their own
 RC_NO_VARIABLE = 111  # variable not found
@@ -49,6 +50,7 @@ RC_CONNECTION = 677  # remote connection failed
 RC_PYTHON = 7102     # anything unexpected
 
 LIST_LIMIT = 1000    # files listed for a folder: one ListObjectsV2 page
+MAX_FOLDER_FILES = 10_000  # maximum files enumerated when reading a whole folder
 SUPPORTED = (".dta", ".parquet", ".csv")
 WINDOWS_MAX_PATH = 259  # MAX_PATH (260) less the terminating NUL
 DOWNLOAD_SUFFIX = 9  # the ".xxxxxxxx" boto3 adds to a file's name while it downloads it
@@ -224,14 +226,85 @@ def _config_value(text: str, number: int, path: str) -> str:
     return re.split(r"[ \t]#", text, maxsplit=1)[0].strip()
 
 
+def _is_host_port(netloc: str) -> bool:
+    """Whether netloc is a bare host[:port] with no userinfo."""
+    if not netloc or "@" in netloc:
+        return False
+    if netloc.startswith("["):
+        end = netloc.find("]")
+        if end <= 1 or "[" in netloc[1:end]:
+            return False
+        tail = netloc[end + 1:]
+        if not tail:
+            return True
+        if not tail.startswith(":"):
+            return False
+        port = tail[1:]
+        return port.isascii() and port.isdigit() and 0 <= int(port) <= 65535
+    if "[" in netloc or "]" in netloc:
+        return False
+    if ":" in netloc:
+        host, port = netloc.split(":", 1)
+        return bool(host) and port.isascii() and port.isdigit() and 0 <= int(port) <= 65535
+    return True
+
+
+def _redact_url(url: str) -> str:
+    """url with any userinfo (even passwords holding @, /, ?, or #), query, and fragment removed."""
+    if not url:
+        return ""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        if "://" in url:
+            scheme, _, rest = url.partition("://")
+            if "@" in rest:
+                rest = rest.rsplit("@", 1)[1]
+            rest = rest.split("?", 1)[0].split("#", 1)[0]
+            return f"{scheme}://{rest}"
+        return url.split("?", 1)[0].split("#", 1)[0]
+    if not parts.scheme or not parts.netloc:
+        return url.split("?", 1)[0].split("#", 1)[0]
+    netloc, path = parts.netloc, parts.path
+    rest = netloc + path
+    if "@" in rest:
+        after = rest.rsplit("@", 1)[1]
+        netloc, sep, tail = after.partition("/")
+        path = sep + tail
+    if not _is_host_port(netloc) and "://" in url:
+        _, _, after_scheme = url.partition("://")
+        if "@" in after_scheme:
+            after = after_scheme.rsplit("@", 1)[1].split("?", 1)[0].split("#", 1)[0]
+            netloc, sep, tail = after.partition("/")
+            path = sep + tail
+    return urlunsplit((parts.scheme, netloc, path, "", ""))
+
+
+def _normalize_endpoint(url: str) -> str:
+    """Normalized endpoint URL for cache scoping: redacted, lowercase scheme & host, no trailing /."""
+    redacted = _redact_url(url.strip())
+    if not redacted:
+        return ""
+    try:
+        parts = urlsplit(redacted)
+    except ValueError:
+        return redacted.rstrip("/")
+    if not parts.scheme or not parts.netloc:
+        return redacted.rstrip("/")
+    return urlunsplit((parts.scheme.lower(), parts.netloc.lower(), parts.path.rstrip("/"), "", ""))
+
+
 def _check(key: str, value: str, where: str) -> str:
     """value, as where (the config file, a global or an environment variable) gives it for key;
     a BucketError, rc 198, if it is not a value key can take."""
     if not value:
         raise BucketError(f"{key} in {where} has no value: give one, or leave {key} out", RC_SYNTAX)
     problem = ""
-    if key == "endpoint" and not re.fullmatch(r"https?://[^\s/?#@]+(/\S*)?", value):
-        problem = "not a URL such as https://s3.wasabisys.com"
+    if key == "endpoint":
+        if re.search(r"[@?#]", value):
+            problem = "not a plain endpoint URL (leave out credentials, query and fragment)"
+        elif not re.fullmatch(r"https?://[^\s/?#@\x00-\x1f\x7f]+(/[^\s?#@\x00-\x1f\x7f]*)?", value):
+            problem = "not a URL such as https://s3.wasabisys.com"
     elif key == "region" and not re.fullmatch(r"[A-Za-z0-9-]+", value):
         problem = "not an AWS region such as us-east-1"
     elif key in ("profile", "mintd_profile") and re.search(r"[\[\]\x00-\x1f\x7f]", value):
@@ -239,7 +312,8 @@ def _check(key: str, value: str, where: str) -> str:
     elif key == "mintd_endpoint_key" and not re.fullmatch(r"[A-Za-z0-9_.-]+", value):
         problem = "not the name of a key in mintd's config"
     if problem:
-        raise BucketError(f"{key} in {where} is {value}, which is {problem}", RC_SYNTAX)
+        shown = _redact_url(value) if key == "endpoint" else value
+        raise BucketError(f"{key} in {where} is {shown}, which is {problem}", RC_SYNTAX)
     return os.path.expanduser(value) if key in PATHS else value
 
 
@@ -263,7 +337,10 @@ class Config:
         """key as an option, a global, an environment variable or the config file gives it;
         None if none of them does."""
         if key in OPTIONS and self.request.get(key, "").strip():
-            return Setting(self.request[key].strip(), "option")
+            value = self.request[key].strip()
+            if key in ("profile", "region"):
+                value = _check(key, value, f"{key}()")
+            return Setting(value, "option")
         name = "BUCKET_" + key.upper()
         for value, where in ((self.request.get("g_" + key, ""), f"global {name}"),
                              (os.environ.get(name, ""), f"environment variable {name}")):
@@ -327,10 +404,13 @@ class Config:
                 RC_SYNTAX) from None
         key = self.get("mintd_endpoint_key").value
         endpoint = config.get(key) if isinstance(config, dict) else None
+        if not endpoint or (isinstance(endpoint, str) and not endpoint.strip()):
+            return (Setting("", f"default: mintd's config has no {key}"),
+                    Setting("", f"default: not mintd's, as mintd's config has no {key}"))
+        endpoint_val = _check("endpoint", str(endpoint).strip(), f"mintd's config {path}")
         name = self.get("mintd_profile").value
         has = _has_profile(self.get("aws_credentials_file").value, name)
-        return (Setting(str(endpoint), f"mintd's config ({key})") if endpoint else
-                Setting("", f"default: mintd's config has no {key}"),
+        return (Setting(endpoint_val, f"mintd's config ({key})"),
                 Setting(name, "default: mintd's profile") if has else
                 Setting("", f"default: the credentials file has no [{name}]"))
 
@@ -352,7 +432,7 @@ def _has_profile(path: str, name: str) -> bool:
     path = os.path.expanduser(os.path.expandvars(path))
     if not path or not os.path.isfile(path):
         return False
-    parser = configparser.ConfigParser()
+    parser = configparser.ConfigParser(interpolation=None)
     try:
         parser.read(path, encoding="utf-8")
     except (configparser.Error, UnicodeDecodeError):
@@ -368,9 +448,47 @@ def _aws_files() -> tuple[str, str]:
             AWS_FILES.get("credentials_file") or os.environ.get("AWS_SHARED_CREDENTIALS_FILE") or "~/.aws/credentials")
 
 
+def _profile_endpoint(path: str, profile: str) -> str:
+    """endpoint_url from the AWS config file at path for profile (or default), else ""."""
+    import configparser
+
+    path = os.path.expanduser(os.path.expandvars(path))
+    if not path or not os.path.isfile(path):
+        return ""
+    parser = configparser.ConfigParser(interpolation=None)
+    try:
+        parser.read(path, encoding="utf-8")
+    except (configparser.Error, UnicodeDecodeError):
+        return ""
+    name = profile or os.environ.get("AWS_PROFILE") or os.environ.get("AWS_DEFAULT_PROFILE") or "default"
+    sections = ["default"] if name == "default" else [f"profile {name}", name]
+    for section in sections:
+        if parser.has_section(section):
+            value = parser.get(section, "endpoint_url", fallback="").strip()
+            if value:
+                return value
+    return ""
+
+
+def _cache_endpoint(config: Config, endpoint: str, profile: str) -> str:
+    """Normalized effective endpoint URL for cache scoping, resolved without any S3 calls."""
+    if endpoint:
+        return _normalize_endpoint(endpoint)
+    for var in ("AWS_ENDPOINT_URL_S3", "AWS_ENDPOINT_URL"):
+        value = os.environ.get(var, "").strip()
+        if value:
+            return _normalize_endpoint(value)
+    from_profile = _profile_endpoint(config.get("aws_config_file").value, profile)
+    if from_profile:
+        return _normalize_endpoint(from_profile)
+    return "https://s3.amazonaws.com"
+
+
 def make_client(endpoint: str = "", profile: str = "", region: str = ""):
     """An S3 client from boto3's standard credential chain, reading the AWS files in AWS_FILES;
     empty arguments mean boto3's defaults."""
+    if endpoint:
+        endpoint = _check("endpoint", endpoint, "endpoint()")
     import boto3
     import botocore.session
     from botocore.config import Config as ClientConfig
@@ -441,10 +559,18 @@ def folder_prefix(key: str) -> str:
 
 
 def list_all(client, bucket: str, prefix: str) -> list[S3Object]:
-    """Every file under prefix, sorted by key, however many pages that takes."""
+    """Every file under prefix, sorted by key, up to MAX_FOLDER_FILES."""
     files = []
     for page in client.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix):
-        files += [S3Object(bucket, o["Key"], o["Size"]) for o in page.get("Contents", []) if not o["Key"].endswith("/")]
+        for o in page.get("Contents", []):
+            if not o["Key"].endswith("/"):
+                files.append(S3Object(bucket, o["Key"], o["Size"]))
+                if len(files) > MAX_FOLDER_FILES:
+                    raise BucketError(
+                        f"s3://{bucket}/{prefix} holds more than {MAX_FOLDER_FILES:,} files: "
+                        "narrow the path, or list the files in a manifest()",
+                        RC_SYNTAX,
+                    )
     return files
 
 
@@ -519,9 +645,25 @@ def _pin(obj: S3Object) -> dict:
 
 
 def download(client, obj: S3Object, dest: str) -> None:
-    """Write obj to dest: the version locate() saw, if the bucket keeps versions."""
-    extra = {"VersionId": obj.version_id} if obj.version_id else None
-    client.download_file(obj.bucket, obj.key, dest, ExtraArgs=extra)
+    """Write obj to dest: the version locate() saw, or pinned to its ETag when unversioned."""
+    pin = _pin(obj)
+    if "IfMatch" in pin:
+        # boto3's S3Transfer rejects IfMatch in ExtraArgs, so stream GetObject directly
+        response = client.get_object(Bucket=obj.bucket, Key=obj.key, **pin)
+        body = response["Body"]
+        try:
+            with open(dest, "wb") as f:
+                for chunk in iter(lambda: body.read(1 << 20), b""):
+                    f.write(chunk)
+        except Exception:
+            _remove(dest)
+            raise
+        finally:
+            close = getattr(body, "close", None)
+            if close:
+                close()
+        return
+    client.download_file(obj.bucket, obj.key, dest, ExtraArgs=pin or None)
 
 
 def find(url: str, endpoint: str = "", profile: str = "", region: str = "",
@@ -552,6 +694,13 @@ def explain(exc: Exception, url: str, endpoint: str = "", profile: str = "") -> 
     via = f" with profile {profile}" if profile else ""
     name = type(exc).__name__
     config, credentials = _aws_files()
+    safe_endpoint = _redact_url(endpoint) if endpoint else ""
+
+    def _clean(text: str) -> str:
+        if endpoint and safe_endpoint != endpoint:
+            text = text.replace(endpoint, safe_endpoint)
+        return re.sub(r"https?://[^\s\"'<>]+", lambda m: _redact_url(m.group(0)), text)
+
     if isinstance(exc, bx.ProfileNotFound):
         missing = getattr(exc, "kwargs", {}).get("profile") or profile
         return BucketError(f"AWS profile {missing} not found in {config} or {credentials}", RC_REFUSED)
@@ -565,9 +714,9 @@ def explain(exc: Exception, url: str, endpoint: str = "", profile: str = "") -> 
         login = f"aws sso login --profile {profile}" if profile else "aws sso login"
         return BucketError(f"the AWS SSO session{via} has expired or is missing: run {login}", RC_REFUSED)
     if isinstance(exc, (bx.ConnectionError, bx.HTTPClientError)):
-        return BucketError(f"could not reach {endpoint or 'AWS S3'}: {exc}", RC_CONNECTION)
+        return BucketError(f"could not reach {safe_endpoint or 'AWS S3'}: {_clean(str(exc))}", RC_CONNECTION)
     if isinstance(exc, ValueError) and "endpoint" in str(exc).lower():
-        return BucketError(f'endpoint({endpoint}) is not a URL such as "https://s3.wasabisys.com"', RC_SYNTAX)
+        return BucketError(f'endpoint({safe_endpoint}) is not a URL such as "https://s3.wasabisys.com"', RC_SYNTAX)
     if isinstance(exc, bx.ClientError):
         code = _error_code(exc)
         if code == "NoSuchBucket":
@@ -586,8 +735,8 @@ def explain(exc: Exception, url: str, endpoint: str = "", profile: str = "") -> 
         message = exc.response.get("Error", {}).get("Message", "")
         return BucketError(f"S3 refused {url}: {code} {message}".strip(), RC_REFUSED)
     if isinstance(exc, bx.BotoCoreError):
-        return BucketError(f"reading {url} failed: {exc}", RC_CONNECTION)
-    return BucketError(f"reading {url} failed: {name}: {exc}", RC_PYTHON)
+        return BucketError(f"reading {url} failed: {_clean(str(exc))}", RC_CONNECTION)
+    return BucketError(f"reading {url} failed: {name}: {_clean(str(exc))}", RC_PYTHON)
 
 
 def _error_code(exc: Exception) -> str:
@@ -611,13 +760,24 @@ def _engine():
     return duckdb, fsspec
 
 
-def _connect(duckdb, source, scratch: str = ""):
+def _connect(duckdb, source, scratch: str = "", allowed_paths=()):
     """A DuckDB connection that reads the files of source as bucket://0.parquet, ..."""
     con = duckdb.connect()
     con.register_filesystem(source)
     if scratch:
         con.execute(f"SET temp_directory = {_sql_string(scratch)}")
     con.execute("SET parquet_metadata_cache = true")  # read each footer once, not at every step
+    con.execute("SET autoinstall_known_extensions = false")
+    con.execute("SET autoload_known_extensions = false")
+    con.execute("SET allow_community_extensions = false")
+    con.execute("SET allow_unsigned_extensions = false")
+    paths = [p for p in allowed_paths if p]
+    if paths:
+        con.execute(f"SET allowed_paths = [{', '.join(_sql_string(p) for p in paths)}]")
+    dirs = ["bucket://"] + ([scratch] if scratch else [])
+    con.execute(f"SET allowed_directories = [{', '.join(_sql_string(d) for d in dirs)}]")
+    con.execute("SET enable_external_access = false")
+    con.execute("SET lock_configuration = true")
     return con
 
 
@@ -642,7 +802,7 @@ def query(items: list, dest: str, columns: list[str], where: str, *, client=None
     duckdb, fsspec = _engine()
     source = _sources(fsspec, client, items)
     scratch = scratch or os.path.join(os.path.dirname(dest), "_duckdb")
-    con = _connect(duckdb, source, scratch)
+    con = _connect(duckdb, source, scratch, allowed_paths=(dest,))
     paths = _paths(len(items))
     try:
         notes = []
@@ -693,7 +853,7 @@ def query(items: list, dest: str, columns: list[str], where: str, *, client=None
         kept = rel.columns
         try:
             rel.create_view("bucket_result")
-            rows = con.execute(f"COPY bucket_result TO {_sql_string(dest)} (FORMAT parquet)").fetchone()[0]
+            rows = con.execute(f"COPY bucket_result TO {_sql_string(dest)} (FORMAT parquet, USE_TMP_FILE false)").fetchone()[0]
         except duckdb.Error as exc:
             if source.error is None and where:
                 raise _where_error(exc, where, in_file) from None
@@ -760,7 +920,26 @@ def _sources(fsspec, client, items: list):
                 response = client.get_object(
                     Bucket=obj.bucket, Key=obj.key, Range=f"bytes={start}-{start + length - 1}", **_pin(obj)
                 )
-                data = response["Body"].read()
+                body = response["Body"]
+                try:
+                    status = response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+                    content_length = response.get("ContentLength")
+                    partial = start > 0 or length < obj.size
+                    if status is not None and status != 206 and partial and (content_length is None or content_length > length):
+                        raise BucketError(
+                            f"{obj.url}: server ignored range request (HTTP {status})",
+                            RC_CONNECTION,
+                        )
+                    data = body.read(length + 1)
+                    if len(data) > length:
+                        raise BucketError(
+                            f"{obj.url}: server returned more than the {length} bytes requested",
+                            RC_CONNECTION,
+                        )
+                finally:
+                    close = getattr(body, "close", None)
+                    if close:
+                        close()
             except Exception as exc:
                 with self._lock:
                     self.error = self.error or (exc, obj.url)
@@ -973,7 +1152,7 @@ def finalize(raw: str, fixed: str, url: str) -> Prepared:
     ado drops. Either way the result is written to fixed. Also counts the rows and estimates
     how much memory they take in Stata."""
     duckdb, fsspec = _engine()
-    con = _connect(duckdb, _sources(fsspec, None, [raw]))
+    con = _connect(duckdb, _sources(fsspec, None, [raw]), allowed_paths=(fixed,))
     try:
         try:
             rel = con.read_parquet("bucket://0.parquet")
@@ -1017,7 +1196,7 @@ def finalize(raw: str, fixed: str, url: str) -> Prepared:
             else:
                 sql = f"SELECT {', '.join(select)} FROM read_parquet('bucket://0.parquet')"
             os.makedirs(os.path.dirname(fixed), exist_ok=True)
-            con.execute(f"COPY ({sql}) TO {_sql_string(fixed)} (FORMAT parquet)")
+            con.execute(f"COPY ({sql}) TO {_sql_string(fixed)} (FORMAT parquet, USE_TMP_FILE false)")
             path = fixed
         return Prepared(path, rows, len(names), memory, rows == 0, [smcl_text(note) for note in notes])
     finally:
@@ -1029,18 +1208,18 @@ def dta_shape(path: str) -> tuple[int, int] | None:
     try:
         with open(path, "rb") as f:
             head = f.read(128)
-    except OSError:
+        xml = re.match(rb"<stata_dta><header><release>(\d+)</release><byteorder>(MSF|LSF)</byteorder><K>", head)
+        if xml:  # formats 117 to 119
+            release, order = int(xml.group(1)), ">" if xml.group(2) == b"MSF" else "<"
+            k_format, n_format = ("I" if release >= 119 else "H"), ("Q" if release >= 118 else "I")
+            k = struct.unpack_from(order + k_format, head, xml.end())[0]
+            n = struct.unpack_from(order + n_format, head, xml.end() + struct.calcsize(k_format) + len(b"</K><N>"))[0]
+            return n, k
+        if len(head) >= 10 and head[0] in (113, 114, 115) and head[1] in (1, 2):
+            k, n = struct.unpack_from((">" if head[1] == 1 else "<") + "HI", head, 4)
+            return n, k
+    except (OSError, struct.error):
         return None
-    xml = re.match(rb"<stata_dta><header><release>(\d+)</release><byteorder>(MSF|LSF)</byteorder><K>", head)
-    if xml:  # formats 117 to 119
-        release, order = int(xml.group(1)), ">" if xml.group(2) == b"MSF" else "<"
-        k_format, n_format = ("I" if release >= 119 else "H"), ("Q" if release >= 118 else "I")
-        k = struct.unpack_from(order + k_format, head, xml.end())[0]
-        n = struct.unpack_from(order + n_format, head, xml.end() + struct.calcsize(k_format) + len(b"</K><N>"))[0]
-        return n, k
-    if len(head) >= 10 and head[0] in (113, 114, 115) and head[1] in (1, 2):
-        k, n = struct.unpack_from((">" if head[1] == 1 else "<") + "HI", head, 4)
-        return n, k
     return None
 
 
@@ -1060,12 +1239,14 @@ def loading_many(rows: int, nfiles: int, memory: int, at_most: bool = False) -> 
 
 # ---- the temp file: <run folder>/<bucket>/<key> ---------------------------------------
 
-_WINDOWS_FORBIDDEN = set('<>:"|?*\\') | {chr(i) for i in range(32)}
+_WINDOWS_FORBIDDEN = set('<>:"|?*\\') | {chr(i) for i in range(32)} | {"\x7f"}
+_WINDOWS_RESERVED = {"CON", "PRN", "AUX", "NUL"} | {f"COM{i}" for i in range(1, 10)} | {f"LPT{i}" for i in range(1, 10)}
+_CONTROL_CHARS = {chr(i) for i in range(32)} | {"\x7f"}
 # Not in a file name anywhere: Stata's loaders (import delimited is an ado-file) expand a macro
 # reference the name holds, so a key such as x`=filewrite(...)'.csv would run code; a " ends a
 # quoted name, and with a ' after it, compound quotes; and Stata reads \ as a folder separator
 # on every system, so it could not delete a file whose name holds one
-_STATA_EXPANDS = set('`$\\"')
+_STATA_EXPANDS = set('`$\\"') | _CONTROL_CHARS
 
 
 def mirror_path(rundir: str, bucket: str, key: str, windows: bool | None = None,
@@ -1098,6 +1279,8 @@ def _safe_name(text: str, windows: bool) -> str:
     text = "".join("_" if ch in _STATA_EXPANDS else ch for ch in text)
     if windows:
         text = "".join("_" if ch in _WINDOWS_FORBIDDEN else ch for ch in text).rstrip(" .") or "_"
+        if text.split(".", 1)[0].rstrip(" ").upper() in _WINDOWS_RESERVED:
+            text = "_" + text
     return text
 
 
@@ -1163,29 +1346,34 @@ def cacheable(version: str) -> bool:
     return version not in ("", "null")
 
 
-def cache_path(cachedir: str, bucket: str, key: str, version: str, windows: bool | None = None) -> str:
+def cache_path(cachedir: str, bucket: str, key: str, version: str, windows: bool | None = None,
+               endpoint: str = "") -> str:
     """Where the cache keeps s3://bucket/key at S3 version: <cachedir>/<id>/<bucket>/<key>,
     laid out as mirror_path lays out a run folder, so c(filename) still names the source.
-    The id, a hash of bucket, key and version, keeps each version in a folder of its own,
+    The id, a hash of endpoint, bucket, key and version, keeps each version in a folder of its own,
     whatever mirror_path changes in the key to make it safe, and leaves room on Windows for
     the temp file it is downloaded to."""
-    return _in_cache(cachedir, cache_id(bucket, key, version), bucket, key, windows)
+    return _in_cache(cachedir, cache_id(bucket, key, version, endpoint), bucket, key, windows)
 
 
-def cache_id(bucket: str, key: str, version: str) -> str:
-    """The name of the cache's folder for s3://bucket/key at S3 version."""
-    return hashlib.sha256("\0".join([bucket, key, version]).encode("utf-8")).hexdigest()[:32]
+def cache_id(bucket: str, key: str, version: str, endpoint: str = "") -> str:
+    """The name of the cache's folder for s3://bucket/key at S3 version (scoped to endpoint)."""
+    norm = _normalize_endpoint(endpoint) if endpoint else ""
+    fields = [norm, bucket, key, version] if norm else [bucket, key, version]
+    return hashlib.sha256("\0".join(fields).encode("utf-8")).hexdigest()[:32]
 
 
 def part_cache_id(sources: list[tuple[str, str, str]], columns: list[str], where: str, lenient: bool = False,
-                  source_column: str = "") -> str:
+                  source_column: str = "", endpoint: str = "") -> str:
     """The name of the cache's folder for part of the files sources, each (bucket, key, S3
     version): the columns typed (each once, in order, as a fixed version's columns expand the
     same way every time), where(), whether a name they lack selects nothing (see query) and,
     for several files, the name of the column that says which file each row came from. Never
-    the id of a whole file, which hashes 3 fields."""
+    the id of a whole file, which hashes 3 or 4 fields."""
     tag = ("part+" if lenient else "part") + (" " + source_column if source_column else "")  # a name has no space
-    fields = [tag, " ".join(dict.fromkeys(columns)), where.strip()] + [x for source in sources for x in source]
+    norm = _normalize_endpoint(endpoint) if endpoint else ""
+    head = [tag, norm] if norm else [tag]
+    fields = head + [" ".join(dict.fromkeys(columns)), where.strip()] + [x for source in sources for x in source]
     return hashlib.sha256("\0".join(fields).encode("utf-8")).hexdigest()[:32]
 
 
@@ -1195,6 +1383,20 @@ def _in_cache(cachedir: str, cid: str, bucket: str, name: str, windows: bool | N
     return mirror_path(folder, bucket, name, windows, WINDOWS_MAX_PATH - CACHE_TEMP_ROOM)
 
 
+def _verify_cache_dir(cachedir: str, cid: str) -> bool:
+    """Whether <cachedir>/<cid> exists and, on POSIX, is a real directory owned by this user."""
+    folder = os.path.join(cachedir, cid)
+    try:
+        st = os.lstat(folder)
+    except OSError:
+        return False
+    if not stat.S_ISDIR(st.st_mode):
+        return False
+    if os.name != "nt" and st.st_uid != os.getuid():
+        return False
+    return True
+
+
 def _cache_folder(cachedir: str, cid: str) -> str:
     """<cachedir>/<cid>, made if need be with CACHE_MARKER in it, so that clear_cache knows
     bucket made it. Cached files can be licensed data, kept until the cache is cleared, so
@@ -1202,11 +1404,37 @@ def _cache_folder(cachedir: str, cid: str) -> str:
     are 0700."""
     if not os.path.isdir(cachedir):
         os.makedirs(cachedir, mode=0o700, exist_ok=True)
-        os.chmod(cachedir, 0o700)
+        if os.name != "nt":
+            os.chmod(cachedir, 0o700)
     folder = os.path.join(cachedir, cid)
-    os.makedirs(folder, mode=0o700, exist_ok=True)
-    with open(os.path.join(folder, CACHE_MARKER), "w", encoding="utf-8") as f:
-        f.write("made by the Stata command bucket, whose bucket cache clear deletes this folder\n")
+    if os.name != "nt":
+        try:
+            st = os.lstat(folder)
+        except FileNotFoundError:
+            os.makedirs(folder, mode=0o700, exist_ok=True)
+            st = os.lstat(folder)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise BucketError(f"refusing to use cache folder {folder}: it is not a real directory", RC_REFUSED)
+        if st.st_uid != os.getuid():
+            raise BucketError(f"refusing to use cache folder {folder}: it is not owned by this user", RC_REFUSED)
+        os.chmod(folder, 0o700)
+    else:
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+    marker = os.path.join(folder, CACHE_MARKER)
+    marker_text = "made by the Stata command bucket, whose bucket cache clear deletes this folder\n"
+    if os.name != "nt":
+        if os.path.islink(marker):
+            raise BucketError(f"refusing to write cache marker {marker}: it is a symlink", RC_REFUSED)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(marker, flags, 0o600)
+        except OSError as exc:
+            raise BucketError(f"refusing to write cache marker {marker}: {exc}", RC_REFUSED) from None
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(marker_text)
+    else:
+        with open(marker, "w", encoding="utf-8") as f:
+            f.write(marker_text)
     return folder
 
 
@@ -1222,12 +1450,12 @@ def _into_place(temp: str, path: str) -> None:
 
 
 def fetch_into_cache(obj: S3Object, cachedir: str, path: str, md5: str, endpoint: str = "",
-                     profile: str = "", region: str = "", client=None) -> None:
+                     profile: str = "", region: str = "", client=None, cache_endpoint: str = "") -> None:
     """Download obj to path in the cache, so that path only ever holds a whole, checked file:
     the download goes to a temp file beside it, which is checked against md5 (if given), made
     read-only and only then renamed to path. A failure or a crash leaves at most a temp file,
     which no lookup takes for path. The file is 0400."""
-    _cache_folder(cachedir, cache_id(obj.bucket, obj.key, obj.version_id))
+    _cache_folder(cachedir, cache_id(obj.bucket, obj.key, obj.version_id, cache_endpoint))
     os.makedirs(os.path.dirname(path), exist_ok=True)
     fd, temp = tempfile.mkstemp(prefix="~", suffix=".part", dir=os.path.dirname(path))
     os.close(fd)
@@ -1254,9 +1482,15 @@ def query_into_cache(items: list, cachedir: str, cid: str, path: str, sidecar: d
         part = query(items, temp, columns, where, client=client, keys=keys, url=url, scratch=scratch, lenient=lenient,
                      source_column=source_column)
         sidecar = dict(sidecar, columns_in_file=part.columns_in_file, notes=part.notes, matched=part.matched)
-        with open(os.path.join(folder, PART_SIDECAR + ".part"), "w", encoding="utf-8") as f:
-            json.dump(sidecar, f)
-        os.replace(os.path.join(folder, PART_SIDECAR + ".part"), os.path.join(folder, PART_SIDECAR))
+        sfd, sidecar_tmp = tempfile.mkstemp(prefix=".bucket-part.", suffix=".tmp", dir=folder)
+        try:
+            with os.fdopen(sfd, "w", encoding="utf-8") as f:
+                if os.name != "nt":
+                    os.fchmod(f.fileno(), 0o600)
+                json.dump(sidecar, f)
+            os.replace(sidecar_tmp, os.path.join(folder, PART_SIDECAR))
+        finally:
+            _remove(sidecar_tmp)
         _into_place(temp, path)
     finally:
         _remove(temp)
@@ -1265,12 +1499,30 @@ def query_into_cache(items: list, cachedir: str, cid: str, path: str, sidecar: d
 
 def part_from_cache(cachedir: str, cid: str, path: str) -> dict | None:
     """What PART_SIDECAR keeps for part of a file cached at path, None if it is not cached."""
+    if not _verify_cache_dir(cachedir, cid):
+        return None
+    if os.path.islink(path) or not os.path.isfile(path):
+        return None
+    sidecar_path = os.path.join(cachedir, cid, PART_SIDECAR)
+    if os.path.islink(sidecar_path):
+        return None
     try:
-        with open(os.path.join(cachedir, cid, PART_SIDECAR), encoding="utf-8") as f:
+        with open(sidecar_path, encoding="utf-8") as f:
             sidecar = json.load(f)
     except (OSError, ValueError):
         return None
-    return sidecar if os.path.isfile(path) and isinstance(sidecar, dict) else None
+    if not isinstance(sidecar, dict):
+        return None
+    size = sidecar.get("size")
+    cols = sidecar.get("columns_in_file")
+    notes = sidecar.get("notes", [])
+    matched = sidecar.get("matched", [])
+    if (isinstance(size, bool) or not isinstance(size, int) or
+            isinstance(cols, bool) or not isinstance(cols, int) or
+            not isinstance(notes, list) or not all(isinstance(n, str) for n in notes) or
+            not isinstance(matched, list) or not all(isinstance(m, str) for m in matched)):
+        return None
+    return sidecar
 
 
 def clear_cache(cachedir: str) -> tuple[int, int]:
@@ -1364,21 +1616,24 @@ def smcl_text(text: str) -> str:
 # Characters that keep a file out of a {stata} link: in the command the link runs they would
 # end the link, its compound quotes or the quoted path, start a macro or an escape, or end the line
 _NOT_IN_LINK = re.compile(r'["`$\\{}\x00-\x1f\x7f]')
+# Same for options, which may legitimately hold double quotes (e.g. where("x > 1")), but not "'
+_NOT_IN_LINK_OPTS = re.compile(r'[`$\\{}\x00-\x1f\x7f]|"\'')
 
 
 def listing_smcl(url: str, files: list[S3Object], more: bool, command: str, opts: str) -> list[str]:
     """SMCL lines for a folder that holds several files: each file a link that runs
     `command "s3://..."` with the same options, followed by its size. A file whose path holds
-    any of _NOT_IN_LINK is shown as plain text, with no link."""
+    any of _NOT_IN_LINK (or if command/opts hold unsafe characters) is shown as plain text, with no link."""
     prefix = parse_url(url)[1]
     if prefix and not prefix.endswith("/"):
         prefix += "/"
     names = [obj.key[len(prefix):] for obj in files]
     width = max(len(name) for name in names)
+    safe_cmd = not _NOT_IN_LINK.search(command) and not _NOT_IN_LINK_OPTS.search(opts)
     lines = []
     for obj, name in zip(files, names):
         shown = smcl_text(name)
-        if not _NOT_IN_LINK.search(obj.url):
+        if safe_cmd and not _NOT_IN_LINK.search(obj.url):
             rerun = f'{command} "{obj.url}"' + (f", {opts}" if opts else "")
             shown = f"{{stata `\"{rerun}\"':{shown}}}"
         lines.append(f"  {shown}{' ' * (width - len(name))}  {human_size(obj.size):>8}")
@@ -1439,7 +1694,7 @@ def settings_report(config: Config) -> dict:
 
     def shown(key: str) -> Setting:
         if key == "endpoint":
-            return Setting(re.sub(r"\?.*$", "", re.sub(r"//[^/@]*@", "//", endpoint.value)) or
+            return Setting(_redact_url(endpoint.value) or
                            "(none: the profile's endpoint_url, else AWS S3)", endpoint.source)
         if key == "profile":
             return Setting(profile.value or "(none: AWS's default credentials)", profile.source)
@@ -1467,14 +1722,23 @@ def settings_report(config: Config) -> dict:
 
 
 def read_request(path: str) -> dict[str, str]:
-    """The name=value lines bucket.ado wrote. They end in \\n alone, so a value can hold any
-    other character, a CR or U+2028 among them."""
-    request = {}
+    """The request bucket.ado wrote: a JSON object of string values, or legacy name=value lines
+    ending in \\n alone (so a value can hold any other character, a CR or U+2028 among them)."""
     with open(path, encoding="utf-8", newline="") as f:
-        for line in f.read().split("\n"):
-            name, sep, value = line.partition("=")
-            if sep:
-                request[name.strip()] = value
+        text = f.read()
+    if text.lstrip().startswith("{"):
+        try:
+            data = json.loads(text)
+        except ValueError as exc:
+            raise BucketError(f"cannot read request file {path}: {exc}", RC_SYNTAX) from None
+        if not isinstance(data, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in data.items()):
+            raise BucketError(f"cannot read request file {path}: expected a JSON object of strings", RC_SYNTAX)
+        return data
+    request = {}
+    for line in text.split("\n"):
+        name, sep, value = line.partition("=")
+        if sep:
+            request[name.strip()] = value
     return request
 
 
@@ -1503,6 +1767,7 @@ class Read:
     profile: str = ""
     region: str = ""
     cachedir: str = ""
+    cache_endpoint: str = ""
 
     @property
     def part(self) -> bool:
@@ -1528,8 +1793,17 @@ def run(request: dict[str, str]) -> dict:
     is made private first: it will hold the files read, and Stata makes folders that others
     can read."""
     rundir = request.get("rundir", "")
-    if rundir and os.name != "nt" and os.path.isdir(rundir):
-        os.chmod(rundir, 0o700)
+    if rundir and os.name != "nt":
+        try:
+            st = os.lstat(rundir)
+        except FileNotFoundError:
+            st = None
+        if st is not None:
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                raise BucketError(f"refusing to use run folder {rundir}: it is not a real directory", RC_REFUSED)
+            if st.st_uid != os.getuid():
+                raise BucketError(f"refusing to use run folder {rundir}: it is not owned by this user", RC_REFUSED)
+            os.chmod(rundir, 0o700)
     config = Config(request)
     AWS_FILES.update(config.aws_files())
     try:
@@ -1555,8 +1829,17 @@ def _run(request: dict[str, str], config: Config) -> dict:
     read = Read(request, get("vars", "").split(), unquote_where(get("where", "")), parse_md5(get("md5", "")),
                 region=config.get("region").value, cachedir=cache_dir(config.get("cache").value))
 
+    connected = False
+
     def connect() -> None:  # the endpoint and profile, only once S3 is called: mintd's config may not be read
+        nonlocal connected
+        if connected:
+            return
         read.endpoint, read.profile = (setting.value for setting in config.endpoint_profile())
+        if read.endpoint:
+            read.endpoint = _check("endpoint", read.endpoint, "endpoint()")
+        read.cache_endpoint = _cache_endpoint(config, read.endpoint, read.profile)
+        connected = True
 
     if get("describe") == "1":
         if read.part or read.md5 or manifest:
@@ -1576,6 +1859,7 @@ def _run(request: dict[str, str], config: Config) -> dict:
         if not key or key.endswith("/"):
             raise _version_of_folder(url)
         if read.cache and cacheable(version):  # cached: no call to S3 at all
+            connect()
             cached = _cached_version(S3Object(bucket, key, 0, version), read)
             if cached:
                 return cached
@@ -1655,15 +1939,17 @@ def _cached_version(obj: S3Object, read: Read) -> dict | None:
     part of it); None if not. Makes no call to S3."""
     ext = check(obj, read)
     if ext == ".parquet" and read.part:
-        cid = part_cache_id([(obj.bucket, obj.key, obj.version_id)], read.columns, read.where)
+        cid = part_cache_id([(obj.bucket, obj.key, obj.version_id)], read.columns, read.where,
+                            endpoint=read.cache_endpoint)
         path = _in_cache(read.cachedir, cid, obj.bucket, obj.key)
         sidecar = part_from_cache(read.cachedir, cid, path)
         if sidecar is None:
             return None
         obj.size = sidecar["size"]
         return _loaded(obj, path, ext, read, Subset(0, 0, sidecar["columns_in_file"], 0), cached=True)
-    path = cache_path(read.cachedir, obj.bucket, obj.key, obj.version_id)
-    if not os.path.isfile(path):
+    cid = cache_id(obj.bucket, obj.key, obj.version_id, read.cache_endpoint)
+    path = _in_cache(read.cachedir, cid, obj.bucket, obj.key)
+    if not _verify_cache_dir(read.cachedir, cid) or os.path.islink(path) or not os.path.isfile(path):
         return None
     obj.size = os.path.getsize(path)
     return _from_cache(obj, path, ext, read)
@@ -1677,7 +1963,8 @@ def read_one(obj: S3Object, read: Read) -> dict:
         client = _client(obj.url, read.endpoint, read.profile, read.region)
         scratch = os.path.join(read.rundir, "_duckdb")
         if cache:
-            cid = part_cache_id([(obj.bucket, obj.key, obj.version_id)], read.columns, read.where)
+            cid = part_cache_id([(obj.bucket, obj.key, obj.version_id)], read.columns, read.where,
+                                endpoint=read.cache_endpoint)
             path = _in_cache(read.cachedir, cid, obj.bucket, obj.key)
             sidecar = part_from_cache(read.cachedir, cid, path)
             if sidecar is not None:
@@ -1691,10 +1978,12 @@ def read_one(obj: S3Object, read: Read) -> dict:
         return _loaded(obj, dest, ext, read, part)
     # A whole file: for a .dta file, a varlist is applied by Stata's use
     if cache:
-        path = cache_path(read.cachedir, obj.bucket, obj.key, obj.version_id)
-        if os.path.isfile(path):
+        cid = cache_id(obj.bucket, obj.key, obj.version_id, read.cache_endpoint)
+        path = _in_cache(read.cachedir, cid, obj.bucket, obj.key)
+        if _verify_cache_dir(read.cachedir, cid) and not os.path.islink(path) and os.path.isfile(path):
             return _from_cache(obj, path, ext, read)
-        fetch_into_cache(obj, read.cachedir, path, read.md5, read.endpoint, read.profile, read.region)
+        fetch_into_cache(obj, read.cachedir, path, read.md5, read.endpoint, read.profile, read.region,
+                         cache_endpoint=read.cache_endpoint)
         return _loaded(obj, path, ext, read, in_cache=True)
     dest = mirror_path(read.rundir, obj.bucket, obj.key)
     os.makedirs(os.path.dirname(dest), exist_ok=True)
@@ -1796,7 +2085,7 @@ def combine_parquet(entries: list[Entry], label: str, read: Read, lenient: bool 
     scratch = os.path.join(read.rundir, "_duckdb")
     if read.part:
         def cached_part(sources: list[tuple[str, str, str]]) -> tuple[str, str, dict | None]:
-            cid = part_cache_id(sources, read.columns, read.where, lenient, read.generate)
+            cid = part_cache_id(sources, read.columns, read.where, lenient, read.generate, endpoint=read.cache_endpoint)
             path = _in_cache(read.cachedir, cid, bucket, name)
             return cid, path, part_from_cache(read.cachedir, cid, path)
 
@@ -1837,11 +2126,13 @@ def whole_files(entries: list[Entry], label: str, read: Read) -> tuple[list[str]
     local: list[str | None] = [None] * len(entries)
     if read.cache:
         for i, entry in enumerate(entries):
-            path = cache_path(read.cachedir, entry.bucket, entry.key, entry.version) if cacheable(entry.version) else ""
-            if path and os.path.isfile(path):  # cached: no call to S3
-                if entry.md5:
-                    check_md5(path, entry.md5, S3Object(entry.bucket, entry.key, 0, entry.version))
-                local[i] = path
+            if cacheable(entry.version):
+                cid = cache_id(entry.bucket, entry.key, entry.version, read.cache_endpoint)
+                path = _in_cache(read.cachedir, cid, entry.bucket, entry.key)
+                if _verify_cache_dir(read.cachedir, cid) and not os.path.islink(path) and os.path.isfile(path):  # cached: no call to S3
+                    if entry.md5:
+                        check_md5(path, entry.md5, S3Object(entry.bucket, entry.key, 0, entry.version))
+                    local[i] = path
     missing = [i for i, path in enumerate(local) if path is None]
     downloads = []
     if missing:
@@ -1859,12 +2150,14 @@ def whole_files(entries: list[Entry], label: str, read: Read) -> tuple[list[str]
         def get(i_obj: tuple[int, S3Object]) -> str:
             i, obj = i_obj
             if i not in dests:
-                path = cache_path(read.cachedir, obj.bucket, obj.key, obj.version_id)
-                if os.path.isfile(path):
+                cid = cache_id(obj.bucket, obj.key, obj.version_id, read.cache_endpoint)
+                path = _in_cache(read.cachedir, cid, obj.bucket, obj.key)
+                if _verify_cache_dir(read.cachedir, cid) and not os.path.islink(path) and os.path.isfile(path):
                     if entries[i].md5:
                         check_md5(path, entries[i].md5, obj)
                     return path
-                fetch_into_cache(obj, read.cachedir, path, entries[i].md5, client=client)
+                fetch_into_cache(obj, read.cachedir, path, entries[i].md5, client=client,
+                                 cache_endpoint=read.cache_endpoint)
             else:
                 path = dests[i]
                 os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -1991,6 +2284,22 @@ def describe(url: str, version: str, read: Read) -> dict:
     }
 
 
+def _check_owned_file(path: str, label: str, must_exist: bool = False) -> None:
+    """On POSIX, verify path is not a symlink, is a regular file, and is owned by this user."""
+    if os.name == "nt":
+        return
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        if must_exist:
+            raise
+        return
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise BucketError(f"refusing to use {label} {path}: it is a symlink or not a regular file", RC_REFUSED)
+    if st.st_uid != os.getuid():
+        raise BucketError(f"refusing to use {label} {path}: it is not owned by this user", RC_REFUSED)
+
+
 def write_result(path: str, result: dict) -> None:
     """The result as a do-file of locals s3rc, s3msg, s3url, s3size, s3version, s3ext,
     s3dest, s3path, s3fetched, s3emptyrow, s3cached, s3nfiles, s3rows, s3memory, s3loading,
@@ -2023,9 +2332,25 @@ def write_result(path: str, result: dict) -> None:
         values.update({f"s3part{i}ext": part["ext"], f"s3part{i}path": part["path"], f"s3part{i}key": part["key"],
                        f"s3part{i}empty": part["empty"], f"s3part{i}n": part["n"]})
         values.update({f"s3part{i}l{j}": label for j, label in enumerate(part["labels"][:3], 1)})
-    with open(path, "w", encoding="utf-8") as f:
-        f.writelines(stata_local(name, str(value)) + "\n" for name, value in values.items())
-        f.write(RESULT_END + "\n")
+    if os.name != "nt":
+        _check_owned_file(path, "result file")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(path, flags, 0o600)
+        except OSError as exc:
+            raise BucketError(f"refusing to write result file {path}: {exc}", RC_REFUSED) from None
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+            os.close(fd)
+            raise BucketError(f"refusing to write result file {path}: it is not owned by this user", RC_REFUSED)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            os.fchmod(f.fileno(), 0o600)
+            f.writelines(stata_local(name, str(value)) + "\n" for name, value in values.items())
+            f.write(RESULT_END + "\n")
+    else:
+        with open(path, "w", encoding="utf-8") as f:
+            f.writelines(stata_local(name, str(value)) + "\n" for name, value in values.items())
+            f.write(RESULT_END + "\n")
 
 
 # The result's last line, which the ado checks for (_bucket_written)
@@ -2060,9 +2385,17 @@ def stata_local(name: str, value: str) -> str:
 
 def main(argv: list[str]) -> int:
     if len(argv) != 3:
-        print("usage: uv run --script bucket_script REQUEST RESULT", file=sys.stderr)
+        print("usage: uv run --locked --script bucket_script REQUEST RESULT", file=sys.stderr)
         return 2
     try:
+        _check_owned_file(argv[2], "result file")
+    except BucketError as err:
+        print(str(err), file=sys.stderr)
+        return 1
+    try:
+        if os.name != "nt":
+            _check_owned_file(argv[1], "request file", must_exist=True)
+            os.chmod(argv[1], 0o600)
         result = run(read_request(argv[1]))
     except BucketError as err:
         result = {"rc": err.rc, "msg": str(err), "lines": err.lines}

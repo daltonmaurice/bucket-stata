@@ -101,10 +101,16 @@ Other behaviour:
   - This does not depend on Stata's Python integration at all.
 - **How the ado calls it:**
   1. It writes a small request file (URL, options, varlist, `where()`, the run folder, whether
-     a Parquet reader is installed). Each line ends in `\n` alone, written so on Windows too, and
-     the script splits on `\n` alone, so a value can hold any other character (a CR, U+2028).
-  2. It runs `uv run --locked --script bucket_script <request file> <result file>` through `shell`. The request
-     file means `where()` quotes never pass through shell quoting.
+     a Parquet reader is installed) as a single UTF-8 JSON object, escaping `"`, `\` and all
+     control characters (`\x00`–`\x1f`, `\x7f`) so embedded newlines or quotes can never smuggle
+     request keys (`bucket_script` validates a JSON object of strings, keeping `\n`-only
+     `name=value` parsing as a legacy fallback).
+  2. It locates `bucket_script` along `c(adopath)`, skipping the current working directory
+     (`.`) unless global `BUCKET_DEV` is non-empty so an untrusted working directory cannot
+     hijack it. It builds the `uv run --locked --script bucket_script <request file> <result file>`
+     command in Mata (POSIX single-quoting on Unix; strict `cmd.exe` quoting and validation on
+     Windows) and runs it with `quietly shell \`macval(cmd)'`. The request file means `where()`
+     quotes never pass through shell quoting.
   3. The script writes the result as a small do-file that sets locals (rc, message, size,
      version, listing). The ado runs it with `include`. Every character Stata would read as a
      quote, a macro or an escape, and every control character, is written as `char()`: the
@@ -117,7 +123,7 @@ Other behaviour:
 - **Finding uv:** `BUCKET_UV` if set, as a Stata global (e.g. in `profile.do`) or an environment
   variable; else `uv` on PATH; else the default install folders (`~/.local/bin/uv`,
   `/opt/homebrew/bin/uv` and `/usr/local/bin/uv`, and `%USERPROFILE%\.local\bin\uv.exe` on
-  Windows). The fallback matters because Stata launched from the macOS Dock does not get the
+  Windows), skipping empty and `.` entries in `PATH` and `uv_dirs`. The fallback matters because Stata launched from the macOS Dock does not get the
   shell's PATH (nor shell environment variables, hence the global). If uv is not found, the
   error says how to install it. (Phase 1e adds `uv` in the config file, after `BUCKET_UV`, and
   makes the default folders the config file's `uv_dirs`.)
@@ -138,8 +144,9 @@ Other behaviour:
     `AWS_PROFILE`, `AWS_DEFAULT_PROFILE`, `AWS_ACCESS_KEY_ID`, `AWS_ENDPOINT_URL(_S3)` set, the
     script uses mintd's settings if mintd is set up, resolved as mintd resolves them: the
     endpoint is `storage_endpoint` in `$MINTD_CONFIG_DIR/config.yaml`, else
-    `~/.config/mintd/config.yaml`; the profile is `mintd` if the AWS credentials file has a
-    `[mintd]` section. Any explicit choice turns the defaults off entirely, so mintd's keys
+    `~/.config/mintd/config.yaml`; the profile is `mintd` if that config supplies a valid
+    endpoint and the AWS credentials file has a `[mintd]` section (without a valid endpoint,
+    mintd's profile is never returned). Any explicit choice turns the defaults off entirely, so mintd's keys
     are never paired with an endpoint the user typed. (SigV4 never sends the secret key, and
     signatures are bound to the host, so even that pairing would leak only the key ID; it is
     avoided anyway.) A config that is not valid YAML is a one-line error, rc 198. (Phase 1e:
@@ -194,7 +201,10 @@ bucket [varlist] using "s3://BUCKET/KEY" [, where("CONDITION") OPTIONS]
   `state = 'CT' and year >= 2020`. It is not Stata's `if`. The help file must say that SQL
   missing-value (NULL) rules apply, not Stata's.
 - **`.dta`:**
-  - `varlist` is passed to `use varlist using`, which saves memory but not download time;
+  - `varlist` is resolved in Mata against `describe using ..., varlist` (supporting wildcards
+    and ranges while blocking `if`/`in`/`using` clause injection and macro expansion) and the
+    validated column names are passed to `use varlist using`, which saves memory but not download
+    time;
   - `where()` is an error.
 - **CSV:** `varlist` and `where()` are both errors that say why.
 - **Folders:** several files are listed rather than combined. (Phase 1d reads a folder's
@@ -219,8 +229,12 @@ bucket [varlist] using "s3://BUCKET/KEY" [, where("CONDITION") OPTIONS]
 - **Engine:** DuckDB reads the file through a small fsspec file system whose every read is a
   boto3 ranged GET pinned to the version (or ETag). DuckDB does the column selection, the
   row-group pruning, the SQL `where()` and the temp Parquet file; the reads are counted for the
-  log line. duckdb and fsspec go in the script header and lock file with boto3, so users install
-  nothing by hand.
+  log line. Each DuckDB connection is locked down (`autoinstall_known_extensions`,
+  `autoload_known_extensions`, `allow_community_extensions`, `allow_unsigned_extensions`, and
+  `enable_external_access` disabled; `allowed_paths` scoped to the output file and
+  `allowed_directories` to `bucket://` plus the scratch folder; `lock_configuration = true`), so
+  `where()` cannot install extensions, read local files, or make network requests. duckdb and
+  fsspec go in the script header and lock file with boto3, so users install nothing by hand.
   - Rejected: s3fs (aiobotocore pins botocore, a 50 MB read-ahead over-fetches, and it still
     needs DuckDB for SQL); DuckDB's httpfs on a presigned URL (works, but the extension downloads
     at run time outside the lock, bytes fetched are only in DuckDB's logs, and the presigned URL
@@ -292,8 +306,8 @@ bucket cache clear
 ### How it works
 
 - **Layout:** `<cache>/<id>/<bucket>/<key>`, where `<id>` is the first 32 hex digits of the
-  SHA-256 of bucket, key and version, and `<bucket>/<key>` is laid out by the same function as
-  the run folder (`mirror_path`). So:
+  SHA-256 of the normalized endpoint, bucket, key and version, and `<bucket>/<key>` is laid out
+  by the same function as the run folder (`mirror_path`). So:
   - `c(filename)` still names the source;
   - each version has a folder of its own, even where `mirror_path` changes a key to make it safe
     (`..`, characters Windows forbids, shortening), which can make two keys look the same;
@@ -319,11 +333,15 @@ bucket cache clear
   the marker, so pointing `BUCKET_CACHE` at a folder that holds other things, even folders named
   by md5s or UUIDs, does not lose them. It removes the read-only flag first, which Windows needs
   before it deletes a file.
-- **Keyed by bucket, key and version, not the endpoint.** S3 version IDs are long random strings,
-  so the same bucket, key and version on two services is not a real risk. Keying by endpoint
-  would also miss the cache whenever the same file is reached two ways (an `endpoint()` option,
-  or the profile's `endpoint_url`). A store that ignores versions cannot fill the cache, since the
-  server must confirm the version (see `version()`); `md5()` is the check on the content itself.
+- **Keyed by normalized endpoint, bucket, key and version.** Scoping the cache ID to the
+  normalized endpoint (redacted, lowercased scheme and host, no trailing `/`, resolved without
+  S3 calls from `endpoint()`, `AWS_ENDPOINT_URL(_S3)`, or the profile's `endpoint_url`,
+  defaulting to `https://s3.amazonaws.com`) prevents cross-endpoint cache poisoning between
+  S3-compatible stores while still hitting the cache when the same endpoint is reached via
+  `endpoint()` or the profile's `endpoint_url`. A store that ignores versions cannot fill the
+  cache, since the server must confirm the version (see `version()`); `md5()` is the check on
+  the content itself. Cache directories and markers are verified to be real user-owned
+  directories/files (no symlinks) on POSIX before reads and writes.
 
 ### How to check it works
 
@@ -339,9 +357,10 @@ bucket cache clear
   the run folder; a result do-file with one line per local whatever the values hold; listings
   that give no link to a name that would break it.
 - `run_all.do`: the same through Stata, with `r(path)` and `r(cached)`, a cache hit with
-  `version()` and an endpoint that cannot be reached, and `save, replace` refused. It sets
-  `BUCKET_CACHE` to its scratch folder, never the user's cache. Also keys holding CRs, loaded
-  and listed, that must not run a command, and a click on the link of an odd but safe name.
+  `version()` making no S3 call (same endpoint, unknown profile) while a different endpoint
+  misses, and `save, replace` refused. It sets `BUCKET_CACHE` to its scratch folder, never the
+  user's cache. Also keys holding CRs, loaded and listed, that must not run a command, and a
+  click on the link of an odd but safe name.
 - `live.do`: a public `.dta` file with `version()` and `md5()` (its ETag),
   read twice with `cache` (the second read from the cache), then `bucket cache clear`. It uses a
   scratch `BUCKET_CACHE` too.
@@ -442,7 +461,8 @@ bucket describe using "s3://BUCKET/KEY" [, version(ID) endpoint(URL) profile(NAM
     one ran its `filewrite()`). For the same reason a local file's name has `_` for `"` too.
 12. **The first-run note** shows only until uv has run `bucket_script` with this lock file once.
     The ado then writes a marker, `<c(tmpdir)>/bucket-uv-ready-<hash>`, named by Mata's `hash1()`
-    of the lock file, so a new lock (a new release) shows the note again.
+    of the lock file plus username and home directory (so users sharing `/tmp` do not collide),
+    and a new lock (a new release) shows the note again.
 13. **Folder listings** end with the files' total size, and an example of reading part of the
     largest Parquet file with a varlist and `where()`. When uv runs but prints nothing (a
     `BUCKET_UV` that is not uv), the error says that, not "uv's messages are above".
@@ -466,12 +486,13 @@ bucket describe using "s3://BUCKET/KEY" [, version(ID) endpoint(URL) profile(NAM
 - **Whole files of a folder or manifest** are downloaded (into the cache with `cache`, each by
   bucket, key and version, as a single file is; each checked against its md5), then joined
   locally by the same query.
-- **A cached part** sits at `<cache>/<id>/<bucket>/<key>`, where the id hashes the files'
-  buckets, keys and versions, the varlist and `where()`. Beside it, in the id folder,
-  `.bucket-part` keeps what the log line needs on a hit (the files' size, their number of
-  columns, the notes on them); it is written before the cached file is renamed into place.
-  `bucket cache clear` deletes it with its folder, and does not count it. (Phase 1f: for several
-  files, the id hashes the source variable's name too.)
+- **A cached part** sits at `<cache>/<id>/<bucket>/<key>`, where the id hashes the normalized
+  endpoint, the files' buckets, keys and versions, the varlist and `where()`. Beside it, in the
+  id folder, `.bucket-part` keeps what the log line needs on a hit (the files' size, their number
+  of columns, the notes on them); it is written atomically via a private (`0600`) temp file
+  before the cached file is renamed into place, and validated on read. `bucket cache clear`
+  deletes it with its folder, and does not count it. (Phase 1f: for several files, the id hashes
+  the source variable's name too.)
 - **What it does not change:** DuckDB's choice of a common type. A column that is DOUBLE in some
   files and VARCHAR in others is read as VARCHAR, so 1.0 becomes `"1.0"` beside `"1"`; the note
   says so. A file whose column names differ only in case (`id` and `ID`) has the second renamed
@@ -609,8 +630,10 @@ cache: /Volumes/data/bucket-cache
   these reads. (Phase 1f: in Stata 16 or newer, a frame of its own instead, and no copy.)
 - Two keys that the run folder would write as one file (`` ` `` and `$` both become `_`) get a
   folder each.
-- **The config file** is read by `Config` in `bucket_script`, and by `_bucket_config` in the
-  ado for `uv` and `uv_dirs`, which it needs before Python runs; both read it by the same rules:
+- **The config file** is read by `Config` in `bucket_script`, and pre-parsed in full by
+  `_bucket_config` in the ado for `uv` and `uv_dirs` (rejecting malformed lines, unclosed quotes,
+  duplicate known keys, and empty values with rc 198 before `uv` can run); both read it by the
+  same rules:
   a line `key: value`, with a space after the colon as YAML needs; a value in quotes is taken as
   typed between them (no escapes, so a Windows path is safe); a `#` at the start of a line, or
   after a space, starts a comment; a leading `~` is the home folder. The ado finds the file
